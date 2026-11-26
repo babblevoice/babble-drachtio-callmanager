@@ -1887,4 +1887,36 @@ describe( "call video codec convergence", function() {
     }
   } )
 
+  it( "reinvite: a failed re-INVITE's SDP neither re-points nor closes the video leg", async function() {
+
+    const { staff, guest } = await bridgedvideocall()
+    const guestvideo = guest.channels.video
+
+    const remotes = []
+    const originalremote = channelproto.remote
+    channelproto.remote = function( r ) {
+      remotes.push( [ this, r ] )
+      return originalremote.call( this, r )
+    }
+    try {
+      /* a 488 whose body declines video */
+      guest._dialog.request = async ( opts ) =>
+        ( { "msg": { "status": 488, "body": guestanswer( opts.body, [] ).sdp } } )
+      await guest.reinvite()
+      expect( guest.channels.video ).to.equal( guestvideo )
+
+      /* and one whose body moves it */
+      guest._dialog.request = async ( opts ) => ( { "msg": { "status": 488,
+        "body": guestanswer( opts.body, [ "vp8" ] ).sdp.replace( "m=video 30002", "m=video 30010" ) } } )
+      await guest.reinvite()
+      expect( guest.channels.video ).to.equal( guestvideo )
+      expect( remotes.filter( ( [ c ] ) => c === guestvideo ) ).to.have.lengthOf( 0 )
+    } finally {
+      // eslint-disable-next-line require-atomic-updates
+      channelproto.remote = originalremote
+    }
+
+    await teardown( staff, guest )
+  } )
+
 } )
