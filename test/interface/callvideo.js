@@ -1845,4 +1845,46 @@ describe( "call video codec convergence", function() {
     await teardown( staff, guest )
   } )
 
+  it( "hangup does not wait for the video leg to close: an unresponsive media node cannot hold the call", async function() {
+
+    const { staff } = await monitoredstaff()
+    const video = staff.channels.video
+
+    /* a media node that never answers the close: the promise only rejects
+       when its timeout expires */
+    let rejected = false
+    let closeasked = false
+    const realclose = video.close.bind( video )
+    video.close = () => {
+      closeasked = true
+      return new Promise( ( resolve, reject ) => setTimeout( () => {
+        rejected = true
+        reject( new Error( "close timed out" ) )
+      }, 300 ) )
+    }
+
+    const unhandled = []
+    const onunhandled = ( e ) => unhandled.push( e )
+    process.on( "unhandledRejection", onunhandled )
+    try {
+      await staff.hangup()
+
+      /* the call is gone - audio closed, cleaned up, out of the store -
+         while the video close is still outstanding */
+      expect( closeasked ).to.be.true
+      expect( rejected ).to.be.false
+      expect( staff.channels.video ).to.be.undefined
+      expect( staff.state.cleaned ).to.be.true
+      expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
+
+      /* and when it does reject, nothing is left unhandled */
+      await sleep( 350 )
+      expect( rejected ).to.be.true
+      expect( unhandled ).to.have.lengthOf( 0 )
+    } finally {
+      process.off( "unhandledRejection", onunhandled )
+      realclose()
+    }
+  } )
+
 } )
