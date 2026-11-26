@@ -1919,4 +1919,21 @@ describe( "call video codec convergence", function() {
     await teardown( staff, guest )
   } )
 
+  it( "an offer whose first audio m-line is disabled: answered at port 0, and our audio channel points at the live one", async function() {
+
+    const offer = staffoffer( [ "vp8" ] )
+      .replace( "m=audio 20000", "m=audio 0 RTP/AVP 0\r\na=inactive\r\nm=audio 20000" )
+    const { staff, captured } = await scenario( [ "vp8" ], [ "vp8" ], offer )
+    await staff.answer()
+
+    const answered = mlines( captured.staffanswer )
+    expect( answered.map( ( m ) => m.type ) ).to.deep.equal( [ "audio", "audio", "video" ] )
+    expect( answered[ 0 ].port ).to.equal( 0 )
+    expect( answered[ 0 ].direction ).to.equal( "inactive" )
+    expect( answered[ 1 ].port ).to.equal( staff.channels.audio.local.port )
+    expect( answered[ 1 ].text ).to.include( "a=rtpmap:8 PCMA/8000" )
+    expect( opened.get( staff.channels.audio ).remote.port ).to.equal( 20000 )
+
+    await teardown( staff )
+  } )
 } )

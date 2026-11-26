@@ -1107,4 +1107,75 @@ describe( "sdp video limits", function() {
     expect( blines( video ) ).to.deep.equal( [] )
     expect( video ).to.not.match( /framerate|max-f/ )
   } )
+  /* an offer whose FIRST audio m-line is disabled (port 0) and a live one follows */
+  const disabledaudiofirst = `v=0
+o=- 4611731400430051336 2 IN IP4 127.0.0.1
+s=-
+t=0 0
+c=IN IP4 192.168.0.50
+m=audio 0 RTP/AVP 0
+a=mid:0
+a=inactive
+m=audio 58779 RTP/AVP 8 101
+a=mid:1
+a=rtpmap:8 PCMA/8000
+a=rtpmap:101 telephone-event/8000
+a=fmtp:101 0-16
+a=sendrecv`.replace(/(\r\n|\n|\r)/gm, "\r\n")
+
+  it( "a disabled (port 0) offered audio m-line is answered at port 0, and our audio answers the live one", async function() {
+
+    const remote = sdp.create( disabledaudiofirst )
+    const local = sdp.create()
+      .addcodecs( "pcma" )
+      .setconnectionaddress( "127.0.0.1" )
+      .setaudioport( 12000 )
+      .mirrormedia( remote, {} )
+
+    const reparsed = sdp.create( local.toString() ).sdp
+    expect( reparsed.media ).to.have.lengthOf( 2 )
+    expect( reparsed.media[ 0 ].type ).to.equal( "audio" )
+    expect( reparsed.media[ 0 ].port ).to.equal( 0 )
+    expect( reparsed.media[ 0 ].direction ).to.equal( "inactive" )
+    expect( String( reparsed.media[ 0 ].mid ) ).to.equal( "0" )
+    expect( reparsed.media[ 1 ].type ).to.equal( "audio" )
+    expect( reparsed.media[ 1 ].port ).to.equal( 12000 )
+    expect( String( reparsed.media[ 1 ].mid ) ).to.equal( "1" )
+
+    /* and what we later do to "our audio" lands on the live m-line, not the
+       disabled one that happens to come first */
+    expect( local.getmedia().port ).to.equal( 12000 )
+    local.setaudiodirection( "sendonly" )
+    expect( local.sdp.media[ 0 ].direction ).to.equal( "inactive" )
+    expect( local.sdp.media[ 1 ].direction ).to.equal( "sendonly" )
+  } )
+
+  it( "the remote's audio target and codecs are read from its live audio m-line, not a disabled first one", async function() {
+
+    const remote = sdp.create( disabledaudiofirst )
+    expect( remote.liveaudio().port ).to.equal( 58779 )
+    expect( remote.getaudio().port ).to.equal( 58779 )
+    expect( remote.intersection( "pcma pcmu", true ) ).to.equal( "pcma" )
+
+    /* an sdp with no audio at all has no live audio, and none is created */
+    const videoonly = sdp.create( chromevideoffer.slice( 0, chromevideoffer.indexOf( "m=audio" ) ) +
+      chromevideoffer.slice( chromevideoffer.indexOf( "m=video" ) ) )
+    expect( videoonly.liveaudio() ).to.be.undefined
+    expect( videoonly.sdp.media ).to.have.lengthOf( 1 )
+  } )
+
+  it( "an offer whose only audio m-line is disabled is answered as it always was", async function() {
+
+    const remote = sdp.create( disabledaudiofirst.slice( 0, disabledaudiofirst.indexOf( "m=audio 58779" ) ) )
+    expect( remote.sdp.media ).to.have.lengthOf( 1 )
+    const local = sdp.create()
+      .addcodecs( "pcma" )
+      .setconnectionaddress( "127.0.0.1" )
+      .setaudioport( 12000 )
+      .mirrormedia( remote, {} )
+
+    const reparsed = sdp.create( local.toString() ).sdp
+    expect( reparsed.media ).to.have.lengthOf( 1 )
+    expect( reparsed.media[ 0 ].port ).to.equal( 12000 )
+  } )
 } )
