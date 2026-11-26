@@ -1780,4 +1780,69 @@ describe( "call video codec convergence", function() {
 
     await teardown( staff, guest )
   } )
+  /* ---- review fixes: fail closed, hangup, failed re-INVITE, monitor options ---- */
+
+  /* the WebRTC offer with the fingerprint taken off its VIDEO m-line only */
+  const webrtcoffernovideofingerprint = ( pt ) => {
+    const offer = webrtcstaffoffer( pt )
+    const at = offer.indexOf( "m=video" )
+    return offer.slice( 0, at ) + offer.slice( at ).replace( /a=fingerprint:[^\r\n]*\r\n/, "" )
+  }
+
+  it( "WebRTC video offered with no fingerprint is rejected (port 0, inactive): no plain relay leg is opened", async function() {
+
+    const offer = webrtcoffernovideofingerprint( 96 )
+    expect( offer.match( /a=fingerprint/g ) ).to.have.lengthOf( 1 )
+
+    const { staff, captured } = await scenario( [ "vp8" ], [ "vp8" ], offer )
+    staff.options.video = true
+    await staff.answer()
+
+    /* no relay leg at all - never one without a dtls block */
+    expect( staff.channels.video ).to.be.undefined
+    expect( relayopens ).to.have.lengthOf( 0 )
+
+    const answered = mlines( captured.staffanswer )
+    expect( answered.map( ( m ) => m.type ) ).to.deep.equal( [ "audio", "video" ] )
+    expect( answered[ 0 ].port ).to.be.above( 0 )
+    expect( answered[ 1 ].port ).to.equal( 0 )
+    expect( answered[ 1 ].direction ).to.equal( "inactive" )
+
+    /* the same offer with its fingerprint is carried, on a secure leg */
+    await teardown( staff )
+    const withfp = await scenario( [ "vp8" ], [ "vp8" ], webrtcstaffoffer( 96 ) )
+    withfp.staff.options.video = true
+    await withfp.staff.answer()
+    expect( withfp.staff.channels.video ).to.be.an( "object" )
+    expect( opened.get( withfp.staff.channels.video ).remote.dtls ).to.be.an( "object" )
+    await teardown( withfp.staff )
+  } )
+
+  it( "WebRTC video answered with no fingerprint closes the leg we offered: it is never pointed anywhere in the clear", async function() {
+
+    const { staff, guest } = await bridgedvideocall()
+    const guestvideo = guest.channels.video
+
+    const remotes = []
+    const originalremote = channelproto.remote
+    channelproto.remote = function( r ) {
+      remotes.push( [ this, r ] )
+      return originalremote.call( this, r )
+    }
+    try {
+      /* the far end answers as WebRTC, video accepted but with no fingerprint */
+      guest._dialog.request = async () =>
+        ( { "msg": { "status": 200, "body": webrtcoffernovideofingerprint( 96 ) } } )
+      await guest.reinvite()
+
+      expect( remotes.filter( ( [ c ] ) => c === guestvideo ) ).to.have.lengthOf( 0 )
+      expect( guest.channels.video ).to.be.undefined
+    } finally {
+      // eslint-disable-next-line require-atomic-updates
+      channelproto.remote = originalremote
+    }
+
+    await teardown( staff, guest )
+  } )
+
 } )
