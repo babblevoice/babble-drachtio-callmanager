@@ -1919,6 +1919,70 @@ describe( "call video codec convergence", function() {
     await teardown( staff, guest )
   } )
 
+  it( "no media: a videomonitor interval or nomedia that is not a positive number falls back to the default, never a hot poll", async function() {
+
+    for( const videomonitor of [
+      { "interval": "soon", "nomedia": "never" },
+      { "interval": {}, "nomedia": [] },
+      { "interval": -5, "nomedia": NaN },
+      { "interval": 0, "nomedia": 0.4 },
+      "fast" ] ) {
+
+      const { staff } = await scenario( [ "vp8" ], [ "vp8" ] )
+      staff.options.video = true
+      staff.options.videomonitor = videomonitor
+
+      /* what the monitor's timer is armed with */
+      const intervals = []
+      const realsetinterval = global.setInterval
+      global.setInterval = ( fn, ms, ...rest ) => {
+        intervals.push( ms )
+        return realsetinterval( fn, ms, ...rest )
+      }
+      try {
+        await staff.answer()
+      } finally {
+        // eslint-disable-next-line require-atomic-updates
+        global.setInterval = realsetinterval
+      }
+      expect( staff._timers.videomonitor ).to.not.be.undefined
+      /* the default period, and no timer anywhere near a hot poll (the
+         other timer armed by answer() is the session timer) */
+      expect( intervals ).to.include( 2000 )
+      expect( intervals.every( ( ms ) => 2000 <= ms ) ).to.be.true
+
+      let polls = 0
+      const video = staff.channels.video
+      const livestats = video.livestats.bind( video )
+      video.livestats = ( ...args ) => {
+        polls++
+        return livestats( ...args )
+      }
+      await sleep( 40 )
+      expect( polls ).to.equal( 0 )
+      expect( staff.videomonitor.nomedia ).to.not.be.true
+
+      await teardown( staff )
+    }
+
+    /* valid values still apply, each on its own; a numeric string counts */
+    const { staff } = await scenario( [ "vp8" ], [ "vp8" ] )
+    staff.options.video = true
+    staff.options.videomonitor = { "interval": "20", "nomedia": "bad" }
+    await staff.answer()
+    let polls = 0
+    const video = staff.channels.video
+    const livestats = video.livestats.bind( video )
+    video.livestats = ( ...args ) => {
+      polls++
+      return livestats( ...args )
+    }
+    await sleep( 70 )
+    expect( polls ).to.be.above( 0 )
+    /* nomedia fell back to 8000 mS, so nothing is flagged yet */
+    expect( staff.videomonitor.nomedia ).to.not.be.true
+    await teardown( staff )
+  } )
   it( "an offer whose first audio m-line is disabled: answered at port 0, and our audio channel points at the live one", async function() {
 
     const offer = staffoffer( [ "vp8" ] )
