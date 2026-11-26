@@ -165,6 +165,10 @@ The relay forwards video untouched - it never transcodes - so both legs of a bri
 
 - **Queues and ring groups.** When a call is adopted and mixed after both legs have already negotiated independently, nothing can pin them to one codec any more. If they chose the same codec, video is bridged. If not (one VP8, one H.264), the call carries audio only rather than relaying undecodable video. Video through a queue therefore depends on both endpoints preferring the same codec.
 - **Extra m-lines.** An offer with an m-line we do not bridge (a SIP phone offering video on a call without `video: true`, T.38, BFCP ...) is answered with that m-line at port 0 and `a=inactive`, as RFC 3264 requires, where older releases left it out of the answer. An endpoint that relied on the omission may behave differently.
+- **A disabled audio m-line.** An offered audio m-line at port 0 is answered at port 0 like any other m-line we do not carry, and our audio answers (and is sent to) the offer's first audio m-line that is live. An offer whose only audio m-line is at port 0 is answered as before.
+- **`a=mid`.** Answers echo the offer's `a=mid` values as given (RFC 5888), including ones that are not numbers, where older releases numbered them.
+- **WebRTC video needs a fingerprint.** On a WebRTC leg a video m-line with no `a=fingerprint` of its own is rejected (port 0, `a=inactive` in our answer; the leg we offered is closed when it is an answer) and the call carries on audio-only. Video on a WebRTC leg is DTLS-SRTP or it is not carried: we never open a plain RTP relay leg for it. A fingerprint given only at session level does not count.
+- **Hangup does not wait for video.** On hangup the video relay leg is told to close and the call carries on tearing down: audio, the dialog and `waitforhangup` no longer wait on it. `channels.closed.video` is filled in by the leg's own close event, which on a slow media node can arrive after `call.destroyed`.
 
 # Examples
 
