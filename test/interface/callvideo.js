@@ -2174,7 +2174,7 @@ describe( "call video codec convergence", function() {
   for( const when of [ "opening", "being probed" ] ) {
     it( `hangup while the video leg is still ${when}: the leg that arrives afterwards is closed, not kept`, async function() {
 
-      const { staff } = await scenario( [ "vp8" ], [ "vp8" ] )
+      const { staff, captured } = await scenario( [ "vp8" ], [ "vp8" ] )
       staff.options.video = true
 
       /* hold the media node's answer - to the open, or to the relay-mode
@@ -2213,17 +2213,87 @@ describe( "call video codec convergence", function() {
       }
 
       try {
-        const answering = staff.answer().catch( () => {} )
+        const answering = staff.answer()
         await waiting
         await staff.hangup()
         expect( staff.state.cleaned ).to.be.true
 
         release()
+        /* and the answer gives up there: it throws nothing and sends no 200 */
         await answering
         await sleep( 5 )
 
         expect( legclosed ).to.be.true
         expect( staff.channels.video ).to.be.undefined
+        expect( captured.staffanswer ).to.be.undefined
+      } finally {
+        projectrtp.openchannel = hooked
+        channelproto.livestats = originallivestats
+        release()
+      }
+
+      expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
+    } )
+  }
+
+  for( const when of [ "opening", "being probed" ] ) {
+    it( `the caller cancels while a dialled leg's video leg is still ${when}: no INVITE is sent for it`, async function() {
+
+      const { staff, captured } = await scenario( [ "vp8" ], [ "vp8" ] )
+
+      let release
+      const gate = new Promise( ( resolve ) => release = resolve )
+      let reached
+      const waiting = new Promise( ( resolve ) => reached = resolve )
+      let leg, legclosed = false
+
+      const hooked = projectrtp.openchannel
+      const originallivestats = channelproto.livestats
+      projectrtp.openchannel = async function( params, cb ) {
+        const chan = await hooked.call( this, params, cb )
+        if( !params || !params.relay ) return chan
+        leg = chan
+        const realclose = chan.close.bind( chan )
+        chan.close = ( ...args ) => {
+          legclosed = true
+          return realclose( ...args )
+        }
+        if( "opening" === when ) {
+          reached()
+          await gate
+        }
+        return chan
+      }
+      if( "being probed" === when ) {
+        channelproto.livestats = async function( ...args ) {
+          if( this === leg ) {
+            reached()
+            await gate
+          }
+          return originallivestats.apply( this, args )
+        }
+      }
+
+      let failed
+      try {
+        const dialling = staff.newuac( { "contact": "1000@dummy", "video": true }, { "fail": ( c ) => failed = c } )
+        await waiting
+
+        /* the caller gives up: staff and the leg being dialled are hung up */
+        await staff._oncanceled()
+
+        release()
+        const guest = await dialling
+        await sleep( 5 )
+
+        /* the leg that arrived late is closed, and nothing was sent: an
+           INVITE now could never be cancelled, so the guest would ring for
+           a caller who has gone */
+        expect( legclosed ).to.be.true
+        expect( captured.guestoffer ).to.be.undefined
+        expect( guest.destroyed ).to.be.true
+        expect( guest.channels.video ).to.be.undefined
+        expect( failed ).to.equal( guest )
       } finally {
         projectrtp.openchannel = hooked
         channelproto.livestats = originallivestats
