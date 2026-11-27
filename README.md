@@ -168,7 +168,8 @@ The relay forwards video untouched - it never transcodes - so both legs of a bri
 - **A disabled audio m-line.** An offered audio m-line at port 0 is answered at port 0 like any other m-line we do not carry, and our audio answers (and is sent to) the offer's first audio m-line that is live. An offer whose only audio m-line is at port 0 is answered as before.
 - **`a=mid`.** Answers echo the offer's `a=mid` values as given (RFC 5888), including ones that are not numbers, where older releases numbered them.
 - **WebRTC video needs a fingerprint.** On a WebRTC leg a video m-line with no `a=fingerprint` of its own is rejected (port 0, `a=inactive` in our answer; the leg we offered is closed when it is an answer) and the call carries on audio-only. Video on a WebRTC leg is DTLS-SRTP or it is not carried: we never open a plain RTP relay leg for it. A fingerprint given only at session level does not count.
-- **Hangup does not wait for video.** On hangup the video relay leg is told to close and the call carries on tearing down: audio, the dialog and `waitforhangup` no longer wait on it. `channels.closed.video` is filled in by the leg's own close event, which on a slow media node can arrive after `call.destroyed`.
+- **Hangup does not wait for video.** On hangup the video relay leg is told to close and the call carries on tearing down: audio, the dialog and `waitforhangup` no longer wait on it. `channels.closed.video` is filled in by the leg's own close event, which on a slow media node can arrive after `call.destroyed`, and on one that never answers does not arrive at all. This holds on a remote media node as well as an in-process one: `channels.count` counts audio channels only.
+- **Audio closing ends the call.** If the audio channel closes on its own (the media node's idle timeout when the far end stops sending audio), the call hangs up and its video relay leg is closed, even while video is still flowing.
 
 # Examples
 
