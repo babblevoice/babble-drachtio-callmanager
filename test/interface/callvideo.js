@@ -1268,6 +1268,58 @@ describe( "call video codec convergence", function() {
     "a=rtpmap:96 VP8/90000",
     "a=sendonly" ].join( "\r\n" ) + "\r\n"
 
+  for( const [ name, gone ] of [
+    [ "the call hangs up", ( guest ) => guest.hangup() ],
+    [ "the video leg closes", async ( guest ) => {
+      const closed = new Promise( ( resolve ) => guest._em.on( "channel", ( ev ) => {
+        if( "close" === ev.event.action ) resolve()
+      } ) )
+      guest.channels.video.close()
+      await closed
+    } ]
+  ] ) {
+    it( `reinvite: ${name} while the re-answer's video address is being resolved - nothing is thrown`, async function() {
+
+      const { staff, guest } = await bridgedvideocall()
+
+      /* the far end names a host for its video, and the lookup is slow: the
+         gap in which the leg the re-answer is for can go */
+      const dns = require( "node:dns" )
+      const originallookup = dns.lookup
+      let lookingup, release
+      const looking = new Promise( ( resolve ) => lookingup = resolve )
+      dns.lookup = function( host, cb ) {
+        if( "slow.example" !== host ) return originallookup.apply( this, arguments )
+        lookingup()
+        release = () => cb( undefined, "127.0.0.9" )
+      }
+
+      try {
+        /* a WebRTC re-answer: its candidates are what we point the leg at */
+        guest._dialog.request = async () => {
+          const moved = webrtcstaffoffer( 96 ).replace( "127.0.0.1 20002", "slow.example 20002" )
+          return { "msg": { "status": 200, "body": moved } }
+        }
+
+        const reinvited = guest.reinvite()
+        await looking
+        await gone( guest )
+        expect( guest.channels.video ).to.be.undefined
+        release()
+
+        /* the rejection used to be a TypeError from a leg that had gone */
+        await reinvited
+        expect( guest.channels.video ).to.be.undefined
+      } finally {
+        // eslint-disable-next-line require-atomic-updates
+        dns.lookup = originallookup
+      }
+
+      if( guest.destroyed ) await teardown( staff )
+      else await teardown( staff, guest )
+    } )
+  }
+
   it( "re-INVITE adding a screen share: every offered m-line is answered, the extra one rejected with port 0", async function() {
 
     const { staff, guest } = await bridgedvideocall()
