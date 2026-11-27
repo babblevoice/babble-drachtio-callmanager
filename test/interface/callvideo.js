@@ -1311,6 +1311,51 @@ describe( "call video codec convergence", function() {
     await teardown( staff, guest )
   } )
 
+  it( "cross-node mix: a guest who hangs up while their replacement video leg is opening leaves no leg behind", async function() {
+
+    const { staff, guest } = await twonodes( true )
+
+    let release
+    const gate = new Promise( ( resolve ) => release = resolve )
+    let reached
+    const waiting = new Promise( ( resolve ) => reached = resolve )
+    let newleg, newlegclosed = false
+
+    const staffaudio = staff.channels.audio
+    const openonnodea = staffaudio.openchannel
+    staffaudio.openchannel = async ( def, cb ) => {
+      const c = await openonnodea( def, cb )
+      if( !def || !def.relay ) return c
+      newleg = c
+      const realclose = c.close.bind( c )
+      c.close = ( ...args ) => {
+        newlegclosed = true
+        return realclose( ...args )
+      }
+      reached()
+      await gate
+      return c
+    }
+
+    try {
+      const mixing = Promise.resolve( staff.mix( guest ) ).catch( () => {} )
+      await waiting
+      await guest.hangup()
+
+      release()
+      await mixing
+      await sleep( 5 )
+
+      expect( newleg ).to.be.an( "object" )
+      expect( newlegclosed ).to.be.true
+      expect( guest.channels.video ).to.be.undefined
+    } finally {
+      release()
+    }
+
+    await staff.hangup()
+  } )
+
   it( "cross-node mix: when the video leg cannot move (no video on staff's side) video is dropped to port 0, never offered from the old node", async function() {
 
     const { staff, guest, reoffers } = await twonodes( false )
@@ -1982,6 +2027,69 @@ describe( "call video codec convergence", function() {
     expect( staff.state.cleaned ).to.be.true
     expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
   } )
+
+  for( const when of [ "opening", "being probed" ] ) {
+    it( `hangup while the video leg is still ${when}: the leg that arrives afterwards is closed, not kept`, async function() {
+
+      const { staff } = await scenario( [ "vp8" ], [ "vp8" ] )
+      staff.options.video = true
+
+      /* hold the media node's answer - to the open, or to the relay-mode
+         probe that follows it - until the call has been hung up */
+      let release
+      const gate = new Promise( ( resolve ) => release = resolve )
+      let reached
+      const waiting = new Promise( ( resolve ) => reached = resolve )
+      let leg, legclosed = false
+
+      const hooked = projectrtp.openchannel
+      const originallivestats = channelproto.livestats
+      projectrtp.openchannel = async function( params, cb ) {
+        const chan = await hooked.call( this, params, cb )
+        if( !params || !params.relay ) return chan
+        leg = chan
+        const realclose = chan.close.bind( chan )
+        chan.close = ( ...args ) => {
+          legclosed = true
+          return realclose( ...args )
+        }
+        if( "opening" === when ) {
+          reached()
+          await gate
+        }
+        return chan
+      }
+      if( "being probed" === when ) {
+        channelproto.livestats = async function( ...args ) {
+          if( this === leg ) {
+            reached()
+            await gate
+          }
+          return originallivestats.apply( this, args )
+        }
+      }
+
+      try {
+        const answering = staff.answer().catch( () => {} )
+        await waiting
+        await staff.hangup()
+        expect( staff.state.cleaned ).to.be.true
+
+        release()
+        await answering
+        await sleep( 5 )
+
+        expect( legclosed ).to.be.true
+        expect( staff.channels.video ).to.be.undefined
+      } finally {
+        projectrtp.openchannel = hooked
+        channelproto.livestats = originallivestats
+        release()
+      }
+
+      expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
+    } )
+  }
 
   it( "reinvite: a failed re-INVITE's SDP neither re-points nor closes the video leg", async function() {
 
