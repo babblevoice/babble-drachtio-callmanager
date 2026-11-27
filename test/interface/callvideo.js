@@ -1005,6 +1005,43 @@ describe( "call video codec convergence", function() {
     await teardown( staff, guest )
   } )
 
+  it( "hold: the held leg's video relay stops receiving, so the media node's idle limit cannot close it, and receives again on unhold", async function() {
+
+    const { staff, guest } = await bridgedvideocall()
+    const staffvideo = staff.channels.video
+    const guestvideo = guest.channels.video
+
+    /* projectrtp closes a relay leg that is receiving after 20 s with no
+       video; one told not to receive is left alone. Record what each leg is told. */
+    const told = []
+    const originaldirection = channelproto.direction
+    channelproto.direction = function( d ) {
+      told.push( [ this, { ...d } ] )
+      return originaldirection.call( this, d )
+    }
+    const tovideo = ( leg ) => told.filter( ( [ chan ] ) => chan === leg ).map( ( [ , d ] ) => d )
+
+    try {
+      /* staff puts us on hold: its camera stops */
+      reinviteinto( staff, staffoffer( [ "vp8" ] ).replace( /a=sendrecv/g, "a=inactive" ) )
+      expect( staff.state.held ).to.be.true
+      expect( tovideo( staffvideo ) ).to.deep.equal( [ { "send": false, "recv": false } ] )
+      /* the other party is not held: its camera is still sending to its leg */
+      expect( tovideo( guestvideo ) ).to.deep.equal( [] )
+
+      reinviteinto( staff, staffoffer( [ "vp8" ] ) )
+      expect( staff.state.held ).to.be.false
+      expect( tovideo( staffvideo ) ).to.deep.equal( [
+        { "send": false, "recv": false },
+        { "send": true, "recv": true }
+      ] )
+    } finally {
+      channelproto.direction = originaldirection
+    }
+
+    await teardown( staff, guest )
+  } )
+
   it( "hold: an inactive re-offer is answered inactive on video", async function() {
 
     const { staff, guest } = await bridgedvideocall()
