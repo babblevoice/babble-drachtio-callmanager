@@ -1107,6 +1107,69 @@ describe( "sdp video limits", function() {
     expect( blines( video ) ).to.deep.equal( [] )
     expect( video ).to.not.match( /framerate|max-f/ )
   } )
+  describe( "a hostile offer costs no more than its size", function() {
+
+    /* The offer is read before anyone is authenticated, so the work per
+       m-line is counted here rather than timed: how often an fmtp entry is
+       looked at must grow with the m-line, not with its square. */
+    const cbp = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+
+    it( "one payload type repeated on every rtpmap is ranked once", async function() {
+      let configreads = 0
+      const om = {
+        "type": "video",
+        "port": 9,
+        "rtp": Array.from( { "length": 1400 }, () => ( { "payload": 96, "codec": "H264", "rate": 90000 } ) ),
+        "fmtp": [ { "payload": 96, get config() { configreads++; return cbp } } ]
+      }
+
+      expect( sdp.relayablevideocodecs( om ) ).to.deep.equal( [ "h264" ] )
+      expect( configreads ).to.equal( 1 )
+
+      configreads = 0
+      expect( sdp.choosevideocodec( om ).payload ).to.equal( 96 )
+      expect( configreads ).to.equal( 1 )
+    } )
+
+    it( "many payload types are each matched to their fmtp in one pass", async function() {
+      const n = 500
+      let fmtpreads = 0
+      const om = {
+        "type": "video",
+        "port": 9,
+        "rtp": Array.from( { "length": n }, ( v, i ) => ( { "payload": 1000 + i, "codec": "H264", "rate": 90000 } ) ),
+        "fmtp": Array.from( { "length": n }, ( v, i ) => ( {
+          get payload() { fmtpreads++; return 1000 + i },
+          "config": cbp
+        } ) )
+      }
+
+      expect( sdp.relayablevideocodecs( om ) ).to.deep.equal( [ "h264" ] )
+      expect( fmtpreads ).to.equal( n )
+
+      fmtpreads = 0
+      expect( sdp.choosevideocodec( om ).payload ).to.equal( 1000 )
+      expect( fmtpreads ).to.equal( n )
+    } )
+
+    it( "an fmtp too long to be honest is not read, and the payload is not relayed", async function() {
+      const om = {
+        "type": "video",
+        "port": 9,
+        "rtp": [ { "payload": 96, "codec": "H264", "rate": 90000 }, { "payload": 97, "codec": "H264", "rate": 90000 } ],
+        "fmtp": [
+          { "payload": 96, "config": cbp + ";x=" + "a".repeat( 30000 ) },
+          { "payload": 97, "config": cbp }
+        ]
+      }
+
+      expect( sdp.choosevideocodec( om ).payload ).to.equal( 97 )
+      om.rtp.pop()
+      expect( sdp.choosevideocodec( om ) ).to.be.undefined
+      expect( sdp.relayablevideocodecs( om ) ).to.deep.equal( [] )
+    } )
+  } )
+
   /* an offer whose FIRST audio m-line is disabled (port 0) and a live one follows */
   const disabledaudiofirst = `v=0
 o=- 4611731400430051336 2 IN IP4 127.0.0.1
