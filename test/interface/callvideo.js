@@ -1454,6 +1454,45 @@ describe( "call video codec convergence", function() {
     await teardown( staff, guest )
   } )
 
+  it( "cross-node mix: a held guest's replacement video leg is told not to receive, as the leg it replaces was", async function() {
+
+    const { staff, guest } = await twonodes( true )
+    const oldguestvideo = guest.channels.video
+
+    const told = []
+    const originaldirection = channelproto.direction
+    channelproto.direction = function( d ) {
+      told.push( [ this, { ...d } ] )
+      return originaldirection.call( this, d )
+    }
+    const tovideo = ( leg ) => told.filter( ( [ chan ] ) => chan === leg ).map( ( [ , d ] ) => d )
+
+    try {
+      /* the guest holds: their camera stops */
+      guest._hold( "inactive" )
+      expect( tovideo( oldguestvideo ) ).to.deep.equal( [ { "send": false, "recv": false } ] )
+
+      /* and is then moved to staff's node. A leg opens receiving, and the
+         media node closes one that receives nothing for 20 s */
+      await staff.mix( guest )
+      const newguestvideo = guest.channels.video
+      expect( newguestvideo ).to.be.an( "object" )
+      expect( newguestvideo ).to.not.equal( oldguestvideo )
+      expect( tovideo( newguestvideo ) ).to.deep.equal( [ { "send": false, "recv": false } ] )
+
+      /* off hold it receives again */
+      guest._unhold()
+      expect( tovideo( newguestvideo ) ).to.deep.equal( [
+        { "send": false, "recv": false },
+        { "send": true, "recv": true }
+      ] )
+    } finally {
+      channelproto.direction = originaldirection
+    }
+
+    await teardown( staff, guest )
+  } )
+
   it( "cross-node mix: a guest who hangs up while their replacement video leg is opening leaves no leg behind", async function() {
 
     const { staff, guest } = await twonodes( true )
