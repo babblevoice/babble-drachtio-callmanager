@@ -651,7 +651,8 @@ describe( "call video codec convergence", function() {
 
     const video = staff.channels.video
     expect( video ).to.be.an( "object" )
-    expect( staff.channels.count ).to.equal( 2 )
+    /* the count is audio's alone: a video leg is not in it */
+    expect( staff.channels.count ).to.equal( 1 )
 
     const closed = new Promise( ( resolve ) => staff._em.on( "channel", ( ev ) => {
       if( "close" === ev.event.action ) resolve( ev.event )
@@ -1885,6 +1886,64 @@ describe( "call video codec convergence", function() {
       process.off( "unhandledRejection", onunhandled )
       realclose()
     }
+  } )
+
+  it( "hangup on a remote media node: a video close that is never answered does not keep the call", async function() {
+
+    const { staff } = await monitoredstaff()
+    const video = staff.channels.video
+    const audio = staff.channels.audio
+
+    /* A remote projectrtp node resolves close() with the close message and
+       delivers the same message as the channel's close event, so _onhangup
+       leaves the cleanup to that event. The in-process node the other tests
+       run on resolves with a boolean and is cleaned up directly. */
+    const realaudioclose = audio.close.bind( audio )
+    audio.close = async ( ...args ) => {
+      realaudioclose( ...args )
+      return { "action": "close" }
+    }
+
+    /* and the video close is never answered: no close event, only a rejection */
+    const realvideoclose = video.close.bind( video )
+    video.close = () => new Promise( ( resolve, reject ) =>
+      setTimeout( () => reject( new Error( "close timed out" ) ), 50 ) )
+
+    try {
+      const done = staff.hangup().then( () => staff.waitforhangup() ).then( () => "hungup" )
+      expect( await Promise.race( [ done, sleep( 1000 ).then( () => "still waiting" ) ] ) ).to.equal( "hungup" )
+
+      expect( staff.state.cleaned ).to.be.true
+      expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
+    } finally {
+      realvideoclose()
+    }
+  } )
+
+  it( "audio closing on its own ends the call, and closes a video leg that is still open", async function() {
+
+    /* projectrtp idle-times-out the audio channel when the far end stops
+       sending audio; video still flowing must not keep a call with no audio */
+    const { staff } = await monitoredstaff()
+    const video = staff.channels.video
+
+    let videocloseasked = false
+    const realvideoclose = video.close.bind( video )
+    video.close = ( ...args ) => {
+      videocloseasked = true
+      return realvideoclose( ...args )
+    }
+
+    /* what the idle timeout does: projectrtp closes the channel under us */
+    staff.channels.audio.close()
+
+    const done = staff.waitforhangup().then( () => "hungup" )
+    expect( await Promise.race( [ done, sleep( 1000 ).then( () => "still up" ) ] ) ).to.equal( "hungup" )
+
+    expect( videocloseasked ).to.be.true
+    expect( staff.channels.video ).to.be.undefined
+    expect( staff.state.cleaned ).to.be.true
+    expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
   } )
 
   it( "reinvite: a failed re-INVITE's SDP neither re-points nor closes the video leg", async function() {
