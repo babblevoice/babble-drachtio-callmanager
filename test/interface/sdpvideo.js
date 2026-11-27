@@ -1150,6 +1150,28 @@ a=sendrecv`.replace(/(\r\n|\n|\r)/gm, "\r\n")
     expect( local.sdp.media[ 1 ].direction ).to.equal( "sendonly" )
   } )
 
+  it( "a re-answer to the same offer keeps our audio on the live m-line", async function() {
+
+    /* a session refresh or hold re-INVITE carries the same shape, and the
+       re-answer is built by mirroring it onto our previous answer - whose
+       first audio m-line is the port 0 one we rejected the disabled line with */
+    const local = sdp.create()
+      .addcodecs( "pcma" )
+      .setconnectionaddress( "127.0.0.1" )
+      .setaudioport( 12000 )
+      .mirrormedia( sdp.create( disabledaudiofirst ), {} )
+
+    local.mirrormedia( sdp.create( disabledaudiofirst ), {} )
+
+    const reparsed = sdp.create( local.toString() ).sdp
+    expect( reparsed.media ).to.have.lengthOf( 2 )
+    expect( reparsed.media[ 0 ].port ).to.equal( 0 )
+    expect( reparsed.media[ 0 ].direction ).to.equal( "inactive" )
+    expect( reparsed.media[ 1 ].port ).to.equal( 12000 )
+    expect( reparsed.media[ 1 ].direction ).to.not.equal( "inactive" )
+    expect( String( reparsed.media[ 1 ].mid ) ).to.equal( "1" )
+  } )
+
   it( "the remote's audio target and codecs are read from its live audio m-line, not a disabled first one", async function() {
 
     const remote = sdp.create( disabledaudiofirst )
