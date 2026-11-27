@@ -1170,6 +1170,61 @@ describe( "sdp video limits", function() {
     } )
   } )
 
+  it( "caph264level caps the video m-line we accepted, not a rejected one ahead of it", async function() {
+
+    /* the first video m-line has nothing the h264 pair can take, so the
+       answer rejects it and accepts the second */
+    const offer = `v=0
+o=- 1 2 IN IP4 1.2.3.4
+s=-
+t=0 0
+c=IN IP4 1.2.3.4
+m=audio 4000 RTP/AVP 0
+a=mid:0
+a=rtpmap:0 PCMU/8000
+m=video 4002 RTP/AVP 96
+a=mid:1
+a=rtpmap:96 VP8/90000
+m=video 4004 RTP/AVP 102
+a=mid:2
+a=rtpmap:102 H264/90000
+a=fmtp:102 profile-level-id=42e028;packetization-mode=1`.replace(/(\r\n|\n|\r)/gm, "\r\n")
+
+    const local = sdp.create()
+      .addcodecs( "pcmu" )
+      .setconnectionaddress( "127.0.0.1" )
+      .setaudioport( 12000 )
+      .mirrormedia( sdp.create( offer ), { "videoport": 12002, "videocodec": "h264" } )
+      .caph264level( 0x15 )
+
+    const reparsed = sdp.create( local.toString() ).sdp
+    expect( reparsed.media[ 1 ].port ).to.equal( 0 )
+    expect( reparsed.media[ 2 ].port ).to.equal( 12002 )
+    expect( reparsed.media[ 2 ].fmtp[ 0 ].config ).to.include( "profile-level-id=42e015" )
+  } )
+
+  it( "a video m-line offered with no formats is rejected with a format list that parses", async function() {
+
+    const offer = `v=0
+o=- 1 2 IN IP4 1.2.3.4
+s=-
+t=0 0
+c=IN IP4 1.2.3.4
+m=audio 4000 RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+m=video 4002 RTP/AVP`.replace(/(\r\n|\n|\r)/gm, "\r\n")
+
+    const out = sdp.create()
+      .addcodecs( "pcmu" )
+      .setconnectionaddress( "127.0.0.1" )
+      .setaudioport( 12000 )
+      .mirrormedia( sdp.create( offer ), {} )
+      .toString()
+
+    expect( out ).to.not.include( "NaN" )
+    expect( out ).to.match( /m=video 0 RTP\/AVP 0\r\n/ )
+  } )
+
   /* an offer whose FIRST audio m-line is disabled (port 0) and a live one follows */
   const disabledaudiofirst = `v=0
 o=- 4611731400430051336 2 IN IP4 127.0.0.1
