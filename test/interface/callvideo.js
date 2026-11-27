@@ -396,6 +396,51 @@ describe( "call video codec convergence", function() {
     await teardown( staff, guest )
   } )
 
+  it( "a guest declining video is not held up by a media node slow to close the unused relay leg", async function() {
+
+    const { staff } = await scenario( [ "vp8", "h264" ], [ "h264" ] )
+    staff.options.video = true
+    await staff.answer()
+
+    /* the leg offered to the guest is closed when they decline video: a
+       media node that never answers that close */
+    let closeasked = false
+    const hooked = projectrtp.openchannel
+    const hang = ( chan, params ) => {
+      if( !params || !params.relay ) return chan
+      const realclose = chan.close.bind( chan )
+      chan.close = () => {
+        closeasked = true
+        setTimeout( realclose, 400 )
+        return new Promise( () => {} )
+      }
+      return chan
+    }
+    projectrtp.openchannel = async function( params, cb ) {
+      return hang( await hooked.call( this, params, cb ), params )
+    }
+    const staffaudio = staff.channels.audio
+    const audioopen = staffaudio.openchannel
+    staffaudio.openchannel = async ( params, cb ) => hang( await audioopen.call( staffaudio, params, cb ), params )
+
+    let guest
+    try {
+      const dialled = staff.newuac( { "contact": "1000@dummy", "video": true } ).then( ( g ) => {
+        guest = g
+        return "answered"
+      } )
+      expect( await Promise.race( [ dialled, sleep( 300 ).then( () => "still waiting" ) ] ) ).to.equal( "answered" )
+      expect( closeasked ).to.be.true
+      expect( guest.channels.video ).to.be.undefined
+    } finally {
+      projectrtp.openchannel = hooked
+      staffaudio.openchannel = audioopen
+    }
+
+    await sleep( 150 )
+    await teardown( staff, guest )
+  } )
+
   it( "adopt-and-mix: independently negotiated legs on DIFFERENT codecs bridge audio but not video", async function() {
 
     /* Queue / ring-group shape: staff is answered first (pinned vp8), the
@@ -2130,6 +2175,8 @@ describe( "call video codec convergence", function() {
       { "interval": {}, "nomedia": [] },
       { "interval": -5, "nomedia": NaN },
       { "interval": 0, "nomedia": 0.4 },
+      /* longer than a timer can hold: Node arms 1 mS for these */
+      { "interval": 3e9, "nomedia": 2 ** 31 },
       "fast" ] ) {
 
       const { staff } = await scenario( [ "vp8" ], [ "vp8" ] )
