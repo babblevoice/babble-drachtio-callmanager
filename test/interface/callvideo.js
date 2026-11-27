@@ -2375,6 +2375,36 @@ describe( "call video codec convergence", function() {
     await teardown( staff, guest )
   } )
 
+  for( const [ nomedia, raises ] of [ [ 1e10, false ], [ 8000, true ] ] ) {
+    it( `no media: a nomedia of ${nomedia} mS ${raises? "is raised once that long has passed": "is kept though no timer could hold it, and is never raised"}`, async function() {
+
+      const { staff } = await scenario( [ "vp8" ], [ "vp8" ] )
+      staff.options.video = true
+      staff.options.videomonitor = { "interval": 20, nomedia }
+      await staff.answer()
+
+      let raised = false
+      staff._em.on( "call.video.nomedia", () => raised = true )
+      /* the monitor has taken its baseline... */
+      await sleep( 60 )
+      expect( raised ).to.be.false
+
+      /* ...and an hour passes with no video: longer than the default
+         nomedia, which an ignored value falls back to */
+      const realnow = Date.now
+      Date.now = () => realnow() + 60 * 60 * 1000
+      try {
+        await sleep( 80 )
+      } finally {
+        // eslint-disable-next-line require-atomic-updates
+        Date.now = realnow
+      }
+      expect( raised ).to.equal( raises )
+
+      await teardown( staff )
+    } )
+  }
+
   it( "no media: a videomonitor interval or nomedia that is not a positive number falls back to the default, never a hot poll", async function() {
 
     for( const videomonitor of [
