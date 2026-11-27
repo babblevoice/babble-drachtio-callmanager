@@ -317,9 +317,10 @@ describe( "call video codec convergence", function() {
   it( "parent answered last: guest's choice is pinned and the staff answer follows it", async function() {
 
     /* staff lists vp8 first, guest prefers h264. Staff is NOT answered yet and
-       has no video option of its own - the child negotiating video must flip
-       it (#answerparent) and the pin (#pincommonvideocodec) must make staff's
-       answer accept h264, not staff's first-listed vp8. */
+       has no video option of its own - the child negotiating video must ask
+       for video on staff's answer (#answerparent) and the pin
+       (#pincommonvideocodec) must make staff's answer accept h264, not
+       staff's first-listed vp8. */
     const { staff, captured } = await scenario( [ "vp8", "h264" ], [ "h264", "vp8" ] )
     expect( staff.options.video ).to.not.equal( true )
 
@@ -330,8 +331,9 @@ describe( "call video codec convergence", function() {
     expect( videoof( captured.guestoffer ).codecs ).to.deep.equal( [ "vp8", "h264" ] )
     expect( captured.guestcodec ).to.equal( "h264" )
 
-    /* the flip happened and staff's answer accepts exactly the guest's codec */
-    expect( staff.options.video ).to.be.true
+    /* staff's answer accepts exactly the guest's codec - asked for that
+       answer only, staff's own options are as the application left them */
+    expect( staff.options.video ).to.not.equal( true )
     const sv = videoof( captured.staffanswer )
     expect( sv.port ).to.be.above( 0 )
     expect( sv.codecs ).to.deep.equal( [ "h264" ] )
@@ -345,6 +347,50 @@ describe( "call video codec convergence", function() {
     expect( staff.channels.video ).to.be.an( "object" )
     /* and the two relay legs are bridged, not just opened */
     expect( mixed( mixes, guest.channels.video, staff.channels.video ) ).to.be.true
+
+    await teardown( staff, guest )
+  } )
+
+  it( "parent answered last: video is asked for that one answer - staff's options are untouched and its re-offers are still answered on the leg", async function() {
+
+    const { staff, captured } = await scenario( [ "vp8" ], [ "vp8" ] )
+    expect( staff.options ).to.not.have.property( "video" )
+
+    const guest = await staff.newuac( { "contact": "1000@dummy", "video": true } )
+
+    /* answered with video because the guest negotiated it... */
+    const staffvideo = staff.channels.video
+    expect( staffvideo ).to.be.an( "object" )
+    expect( videoof( captured.staffanswer ).port ).to.equal( staffvideo.local.port )
+    /* ...and nothing was written to staff for it: no option outlives the
+       answer to follow staff into a later pairing or a transfer */
+    expect( staff.options ).to.not.have.property( "video" )
+
+    /* the leg is what says staff carries video now. A session refresh is
+       answered on it, */
+    const refreshed = reinviteinto( staff, staffoffer( [ "vp8" ] ) )
+    expect( videoof( refreshed ).port ).to.equal( staffvideo.local.port )
+    expect( staff.channels.video ).to.equal( staffvideo )
+
+    /* a re-offer moving the payload type re-points it, */
+    expect( videoof( reinviteinto( staff, staffofferpt( 98 ) ) ).pts ).to.deep.equal( { "vp8": "98" } )
+
+    /* and a re-INVITE of our own still offers it */
+    let reoffer
+    staff._dialog.request = async ( opts ) => {
+      reoffer = opts.body
+      return {}
+    }
+    await staff.reinvite()
+    expect( videoof( reoffer ).port ).to.equal( staffvideo.local.port )
+
+    /* once the leg has gone, so has the video: nothing remembers it */
+    staffvideo.close()
+    await sleep( 20 )
+    expect( staff.channels.video ).to.be.undefined
+    const after = mlines( reinviteinto( staff, staffoffer( [ "vp8" ] ) ) )
+    expect( after[ 1 ].type ).to.equal( "video" )
+    expect( after[ 1 ].port ).to.equal( 0 )
 
     await teardown( staff, guest )
   } )
@@ -643,7 +689,7 @@ describe( "call video codec convergence", function() {
     /* staff's answer (sent once the guest answered) accepts the same codec
        on staff's own PT, at the guest's lower level, feedback staff offered
        minus transport-cc */
-    expect( staff.options.video ).to.be.true
+    expect( staff.options.video ).to.not.equal( true )
     const sv = videoof( captured.staffanswer )
     expect( sv.port ).to.be.above( 0 )
     expect( sv.codecs ).to.deep.equal( [ "h264" ] )
