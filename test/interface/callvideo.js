@@ -272,9 +272,10 @@ describe( "call video codec convergence", function() {
   /**
    * Set up a scenario: inbound staff call offering staffcodecs (or the given
    * raw offer), a guest that answers with guestpreference. Captures staff's
-   * answer and our offer.
+   * answer and our offer. guesttransport rewrites the guest's answer before
+   * it is sent (aswebrtc makes the guest a browser).
    */
-  async function scenario( staffcodecs, guestpreference, rawoffer, guesth264fmtp ) {
+  async function scenario( staffcodecs, guestpreference, rawoffer, guesth264fmtp, guesttransport ) {
     const srfscenario = new srf.srfscenario()
     const captured = { "staffanswer": undefined, "guestoffer": undefined, "guestcodec": undefined }
 
@@ -288,7 +289,7 @@ describe( "call video codec convergence", function() {
       const answer = guestanswer( options.localSdp, guestpreference, guesth264fmtp )
       captured.guestcodec = answer.codec
       const req = new srf.req()
-      req.msg.body = answer.sdp
+      req.msg.body = guesttransport? guesttransport( answer.sdp ): answer.sdp
       return new srf.dialog( req )
     } )
 
@@ -1280,7 +1281,10 @@ describe( "call video codec convergence", function() {
   ] ) {
     it( `reinvite: ${name} while the re-answer's video address is being resolved - nothing is thrown`, async function() {
 
-      const { staff, guest } = await bridgedvideocall()
+      /* the re-answer below is a WebRTC one, beside staff's plain RTP leg:
+         that pairing is only carried when the application allows it, and the
+         leg's address is only resolved when it is carried */
+      const { staff, guest } = await bridgedvideocall( { "videoplain": true } )
 
       /* the far end names a host for its video, and the lookup is slow: the
          gap in which the leg the re-answer is for can go */
@@ -2012,9 +2016,11 @@ describe( "call video codec convergence", function() {
 
   it( "re-INVITE moving the video payload type on a WebRTC leg re-points the codec without restarting DTLS", async function() {
 
+    /* staff is a browser and this guest answers in plain RTP: carried only
+       because the application allows that pairing (videoplain) */
     const r = await scenario( [ "vp8" ], [ "vp8" ], webrtcstaffoffer( 96 ) )
     const { staff } = r
-    const guest = await staff.newuac( { "contact": "1000@dummy", "video": true } )
+    const guest = await staff.newuac( { "contact": "1000@dummy", "video": true, "videoplain": true } )
     const staffvideo = staff.channels.video
     expect( staffvideo ).to.be.an( "object" )
     /* a secure leg: opened with a dtls block (remote() with one restarts
@@ -2487,5 +2493,153 @@ describe( "call video codec convergence", function() {
     expect( opened.get( staff.channels.audio ).remote.port ).to.equal( 20000 )
 
     await teardown( staff )
+  } )
+
+  /* ---- a DTLS-SRTP video leg is never bridged to a plain RTP one ---- */
+
+  /**
+   * A plain RTP SDP as a browser would send it: every live m-line on
+   * UDP/TLS/RTP/SAVPF with its own ICE, fingerprint and candidate.
+   * @param { string } sdp
+   * @returns { string }
+   */
+  function aswebrtc( sdp ) {
+    const [ session, ...media ] = sdp.trimEnd().split( /\r\n(?=m=)/ )
+    return [ session, ...media.map( ( m ) => {
+      const port = parseInt( m.match( /^m=\w+ (\d+)/ )[ 1 ] )
+      if( !port ) return m
+      return [
+        m.replace( "RTP/AVP", "UDP/TLS/RTP/SAVPF" ),
+        "a=ice-ufrag:K8PO",
+        "a=ice-pwd:3RU9dMh3eDbYsfJIyQ4ki5va",
+        "a=fingerprint:sha-256 73:D5:EC:C0:BF:A7:CA:42:1B:DE:B6:EA:CE:B9:D0:32:38:65:50:4A:27:BF:58:9A:DF:24:B2:10:53:58:88:B9",
+        "a=setup:active",
+        "a=rtcp-mux",
+        `a=candidate:1 1 udp 2122260223 127.0.0.1 ${port} typ host`
+      ].join( "\r\n" )
+    } ) ].join( "\r\n" ) + "\r\n"
+  }
+
+  /** the legs c's video relay leg relays to and from */
+  const videopeers = ( c ) => groups.peers( c.channels.video )
+
+  it( "a browser guest's video is not relayed to staff on a plain RTP phone: staff's video is answered with port 0", async function() {
+
+    /* the waiting room as it is dialled from a SIP video phone: staff offers
+       RTP/AVP, the guest answers DTLS-SRTP */
+    const { staff, captured } = await scenario( [ "vp8" ], [ "vp8" ], undefined, undefined, aswebrtc )
+    const guest = await staff.newuac( { "contact": "1000@dummy", "video": true } )
+
+    /* the guest's leg is the secure one, and it is the only video leg */
+    expect( guest.channels.video ).to.be.an( "object" )
+    expect( staff.channels.video ).to.be.undefined
+    expect( relayopens ).to.have.lengthOf( 1 )
+
+    /* staff is told no to video, and keeps its audio */
+    const answered = mlines( captured.staffanswer )
+    expect( answered.map( ( m ) => m.type ) ).to.deep.equal( [ "audio", "video" ] )
+    expect( answered[ 0 ].port ).to.be.above( 0 )
+    expect( answered[ 1 ].port ).to.equal( 0 )
+    expect( answered[ 1 ].direction ).to.equal( "inactive" )
+    expect( mixed( mixes, staff.channels.audio, guest.channels.audio ) ).to.be.true
+
+    /* and the guest's video goes to nobody */
+    expect( videopeers( guest ) ).to.deep.equal( [] )
+
+    await teardown( staff, guest )
+  } )
+
+  it( "staff in a browser is not sent the video of a guest on plain RTP, nor the guest theirs", async function() {
+
+    const { staff, captured } = await scenario( [ "vp8" ], [ "vp8" ], webrtcstaffoffer( 96 ) )
+    const guest = await staff.newuac( { "contact": "1000@dummy", "video": true } )
+
+    expect( guest.channels.video ).to.be.an( "object" )
+    expect( staff.channels.video ).to.be.undefined
+    expect( mlines( captured.staffanswer )[ 1 ].port ).to.equal( 0 )
+    expect( videopeers( guest ) ).to.deep.equal( [] )
+
+    await teardown( staff, guest )
+  } )
+
+  it( "videoplain on the pair allows it: the same two legs are bridged", async function() {
+
+    const { staff, captured } = await scenario( [ "vp8" ], [ "vp8" ], undefined, undefined, aswebrtc )
+    const guest = await staff.newuac( { "contact": "1000@dummy", "video": true, "videoplain": true } )
+
+    expect( staff.channels.video ).to.be.an( "object" )
+    expect( mlines( captured.staffanswer )[ 1 ].port ).to.equal( staff.channels.video.local.port )
+    /* one of each kind */
+    expect( opened.get( staff.channels.video ).remote ).to.not.have.property( "dtls" )
+    expect( videopeers( staff ) ).to.deep.equal( [ guest.channels.video ] )
+
+    await teardown( staff, guest )
+  } )
+
+  it( "two browsers are bridged as before: both legs DTLS-SRTP", async function() {
+
+    const { staff } = await scenario( [ "vp8" ], [ "vp8" ], webrtcstaffoffer( 96 ), undefined, aswebrtc )
+    const guest = await staff.newuac( { "contact": "1000@dummy", "video": true } )
+
+    expect( staff.channels.video ).to.be.an( "object" )
+    expect( opened.get( staff.channels.video ).remote.dtls ).to.be.an( "object" )
+    expect( videopeers( staff ) ).to.deep.equal( [ guest.channels.video ] )
+
+    await teardown( staff, guest )
+  } )
+
+  it( "a re-answer that turns a guest's leg DTLS-SRTP beside plain RTP staff closes the leg: nothing is left bridged across", async function() {
+
+    const { staff, guest } = await bridgedvideocall()
+    const guestvideo = guest.channels.video
+
+    const remotes = []
+    const originalremote = channelproto.remote
+    channelproto.remote = function( r ) {
+      remotes.push( [ this, r ] )
+      return originalremote.call( this, r )
+    }
+    try {
+      guest._dialog.request = async () =>
+        ( { "msg": { "status": 200, "body": webrtcstaffoffer( 96 ) } } )
+      await guest.reinvite()
+
+      /* never pointed at the new, secure far end while staff's leg is plain */
+      expect( remotes.filter( ( [ c ] ) => c === guestvideo ) ).to.have.lengthOf( 0 )
+      expect( guest.channels.video ).to.be.undefined
+      expect( groups.peers( staff.channels.video ) ).to.deep.equal( [] )
+    } finally {
+      // eslint-disable-next-line require-atomic-updates
+      channelproto.remote = originalremote
+    }
+
+    await teardown( staff, guest )
+  } )
+
+  it( "mix() of two calls negotiated apart keeps a DTLS-SRTP video leg from a plain RTP one, unless videoplain", async function() {
+
+    /* two calls answered on their own, as a queue's caller and its agent
+       are: neither saw the other when its video was negotiated */
+    const plain = ( await scenario( [ "vp8" ], [ "vp8" ] ) ).staff
+    plain.options.video = true
+    await plain.answer()
+    const secure = ( await scenario( [ "vp8" ], [ "vp8" ], webrtcstaffoffer( 96 ) ) ).staff
+    secure.options.video = true
+    await secure.answer()
+    expect( opened.get( plain.channels.video ).remote ).to.not.have.property( "dtls" )
+    expect( opened.get( secure.channels.video ).remote.dtls ).to.be.an( "object" )
+
+    await plain.mix( secure )
+    expect( mixed( mixes, plain.channels.audio, secure.channels.audio ) ).to.be.true
+    expect( mixed( mixes, plain.channels.video, secure.channels.video ) ).to.be.false
+    expect( videopeers( plain ) ).to.deep.equal( [] )
+
+    /* the application's say-so, on either call, carries it */
+    secure.options.videoplain = true
+    await plain.mix( secure )
+    expect( videopeers( plain ) ).to.deep.equal( [ secure.channels.video ] )
+
+    await secure.hangup()
+    await teardown( plain )
   } )
 } )
