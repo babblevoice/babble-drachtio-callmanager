@@ -282,6 +282,87 @@ describe( "call object", function() {
 
   } )
 
+  /**
+   * Wrap a channel's mix so a test can tell how many turns of the microtask
+   * queue passed between the audio mix and call.mix. ticks.sync is set one
+   * turn after mix() was called; ticks.settled one turn after the turn its
+   * result is delivered in.
+   */
+  function watchaudiomix( channel ) {
+    const ticks = { "sync": false, "settled": false }
+    const mix = channel.mix
+    channel.mix = function( ...args ) {
+      const result = Promise.resolve( mix.apply( channel, args ) )
+      Promise.resolve().then( () => { ticks.sync = true } )
+      result.then( () => Promise.resolve().then( () => { ticks.settled = true } ) )
+      return result
+    }
+    return ticks
+  }
+
+  it( "audio only: a child bridging to its parent emits call.mix in the tick the audio is mixed", async function() {
+
+    const srfscenario = new srf.srfscenario()
+
+    const call = await new Promise( ( resolve ) => {
+      srfscenario.oncall( async ( call ) => { resolve( call ) } )
+      srfscenario.inbound()
+    } )
+
+    /* the child's channel only exists once newuac is under way: preconnect is
+       handed the child just before the mix, with its channel open */
+    let ticks
+    call.preconnect( ( c ) => { ticks = watchaudiomix( c.channels.audio ) } )
+
+    let mixes = 0
+    let yielded
+    call.on( "call.mix", () => {
+      mixes++
+      yielded = ticks.sync
+    } )
+
+    const child = await call.newuac( { "contact": "1000@dummy" } )
+
+    /* recording and presence start on call.mix and assume nothing has run
+       since the mix was issued - a yield here (an await on video there is
+       none of) reorders them against what follows the bridge */
+    expect( mixes ).to.equal( 1 )
+    expect( yielded ).to.be.false
+
+    await child.hangup()
+    await call.hangup()
+  } )
+
+  it( "audio only: mix() emits call.mix as soon as the audio mix returns", async function() {
+
+    const srfscenario = new srf.srfscenario()
+
+    const call = await new Promise( ( resolve ) => {
+      srfscenario.oncall( async ( call ) => { resolve( call ) } )
+      srfscenario.inbound()
+    } )
+
+    await call.answer()
+    const agent = await call.newuac( { "contact": "1000@dummy", "orphan": true } )
+
+    const ticks = watchaudiomix( call.channels.audio )
+
+    let mixes = 0
+    let yielded
+    call.on( "call.mix", () => {
+      mixes++
+      yielded = ticks.settled
+    } )
+
+    await call.mix( agent )
+
+    expect( mixes ).to.equal( 1 )
+    expect( yielded ).to.be.false
+
+    await agent.hangup()
+    await call.hangup()
+  } )
+
   it( "call.preconnect/postconnect - parent-leg hooks fire around adopt-and-mix (enterprise/ring-group path)", async function() {
 
     const srfscenario = new srf.srfscenario()
