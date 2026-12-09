@@ -21,7 +21,7 @@
   "license": "MIT",
   "dependencies": {
     "@babblevoice/babble-drachtio-auth": "^1.0.2",
-    "@babblevoice/projectrtp": "^3.2.2",
+    "@babblevoice/projectrtp": "^3.8.0",
     "drachtio-srf": "^4.4.47",
     "uuid": "^8.3.2"
   },
