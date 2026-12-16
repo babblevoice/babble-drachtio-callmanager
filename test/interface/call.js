@@ -1113,6 +1113,52 @@ describe( "call object", function() {
     expect( c.established ).to.be.false
   } )
 
+  it( "uas.answer - a callee who answers a caller hung up while our 200 is being sent is hung up without waiting on the caller's BYE", async function() {
+
+    const srfscenario = new srf.srfscenario()
+
+    /* srf resolves destroy() once the BYE is answered: a phone that has gone
+       never answers it */
+    const d = new srf.dialog()
+    let destroycount = 0
+    d.destroy = () => {
+      destroycount++
+      return new Promise( () => {} )
+    }
+
+    const c = await new Promise( ( resolve ) => {
+      srfscenario.oncall( async ( call ) => { resolve( call ) } )
+      srfscenario.inbound()
+    } )
+
+    /* e.g. its ring timer, or another leg, in the same read from drachtio as
+       the 200 went */
+    srfscenario.oncreateUAS( async () => {
+      await c.hangup()
+      return d
+    } )
+
+    const child = await Promise.race( [
+      c.newuac( { "contact": "1000@dummy" } ),
+      new Promise( ( resolve ) => setTimeout( () => resolve( "still waiting" ), 500 ) )
+    ] )
+
+    expect( child ).to.not.equal( "still waiting" )
+    expect( destroycount ).to.equal( 1 )
+
+    await child.waitforhangup()
+
+    expect( child.destroyed ).to.be.true
+    expect( child.hangup_cause.reason ).to.equal( "USER_GONE" )
+    expect( c.destroyed ).to.be.true
+    expect( c.established ).to.be.false
+    expect( await callstore.stats() ).to.deep.include( {
+      "storebycallid": 0,
+      "storebyuuid": 0,
+      "storebyentity": 0
+    } )
+  } )
+
   it( "uas.newuac - authed event", async function() {
 
     const options = {
