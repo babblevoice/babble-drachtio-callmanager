@@ -1051,7 +1051,7 @@ describe( "newuac - a leg hung up while its channel opens", function() {
   } )
 } )
 
-describe( "late negotiation - a leg hung up while its channel opens", function() {
+describe( "late negotiation - a leg that ends before its ACK", function() {
 
   afterEach( function() {
     clearcallmanager()
@@ -1061,7 +1061,66 @@ describe( "late negotiation - a leg hung up while its channel opens", function()
     clearcallmanager()
   } )
 
-  it( "the caller cancels as the far end answers: the leg's channel is closed, the 200 is ACKed and the dialog ended, and the caller is not answered", async function() {
+  /**
+   * Have the far end answer our late-offer INVITE with offer in its 200, as
+   * drachtio resolves a noAck INVITE: the 200, and an ack() that sends our
+   * answer and only then gives us the dialog. Before it there is no dialog,
+   * and nothing to destroy.
+   * @param { object } srfscenario
+   * @param { string } offer
+   * @returns { { acks: Array< string >, ended: boolean } } - our ACKs' bodies, and whether we sent the BYE
+   */
+  function answerslate( srfscenario, offer ) {
+    const far = { "acks": [], "ended": false }
+    const dialog = new srf.dialog()
+    const destroy = dialog.destroy.bind( dialog )
+    dialog.destroy = ( ...a ) => {
+      far.ended = true
+      return destroy( ...a )
+    }
+
+    srfscenario.oncreateUAC( async () => ( {
+      "sdp": offer,
+      "res": { "msg": { "body": offer }, "get": () => undefined, "getParsedHeader": () => undefined },
+      "ack": async ( sdp ) => {
+        far.acks.push( sdp )
+        return dialog
+      }
+    } ) )
+    return far
+  }
+
+  /**
+   * Does this answer have m-lines, and decline every one (port 0)?
+   * @param { string } sdp
+   * @returns { boolean }
+   */
+  function declinesall( sdp ) {
+    const mlines = sdp.split( /\r?\n/ ).filter( ( l ) => l.startsWith( "m=" ) )
+    return 0 < mlines.length && mlines.every( ( l ) => "0" === l.split( " " )[ 1 ] )
+  }
+
+  /**
+   * Count the CANCELs we send (the mock's req is the INVITE we sent).
+   * @param { function( { cancels: function(): number } ): Promise } test
+   * @returns { Promise }
+   */
+  async function countingcancels( test ) {
+    let cancels = 0
+    const cancel = srf.req.prototype.cancel
+    srf.req.prototype.cancel = function( ...a ) {
+      cancels++
+      return cancel.apply( this, a )
+    }
+    try {
+      await test( { "cancels": () => cancels } )
+    } finally {
+      // eslint-disable-next-line require-atomic-updates
+      srf.req.prototype.cancel = cancel
+    }
+  }
+
+  it( "the caller cancels as the far end answers: the leg's channel is closed, the 200 is ACKed declining the offer and the dialog ended, and the caller is not answered", async function() {
 
     /*
     Phone                 BV                   Gateway
@@ -1071,34 +1130,14 @@ describe( "late negotiation - a leg hung up while its channel opens", function()
     |                      |  (channel opening)   |
     |---------CANCEL------>|                      |
     |<--------487----------|                      |
-    |                      |---------ACK (answer)>|
+    |                      |-----ACK (port 0)---->|
     |                      |---------BYE--------->|
     */
 
     await watched( async ( { opened, unhandled } ) => {
       const srfscenario = new srf.srfscenario()
       const { caller, sent } = await inbound( srfscenario )
-
-      /* what drachtio resolves a noAck INVITE with: the far end's offer in
-         its 200, and an ack() that sends our answer and only then gives us
-         the dialog - before it there is no dialog, and nothing to destroy */
-      const offer = progress().msg.body
-      const dialog = new srf.dialog()
-      let ended = false
-      const destroy = dialog.destroy.bind( dialog )
-      dialog.destroy = ( ...a ) => {
-        ended = true
-        return destroy( ...a )
-      }
-      const acks = []
-      srfscenario.oncreateUAC( async () => ( {
-        "sdp": offer,
-        "res": { "msg": { "body": offer }, "get": () => undefined, "getParsedHeader": () => undefined },
-        "ack": async ( sdp ) => {
-          acks.push( sdp )
-          return dialog
-        }
-      } ) )
+      const far = answerslate( srfscenario, progress().msg.body )
 
       /* a late leg opens its channel once the 200 is in: hold it back until
          the caller (and so the leg) has gone */
@@ -1118,9 +1157,9 @@ describe( "late negotiation - a leg hung up while its channel opens", function()
       expect( sent ).to.not.include( 200 )
 
       /* the 200 still gets its ACK, with an answer, and then a BYE */
-      expect( acks ).to.have.lengthOf( 1 )
-      expect( acks[ 0 ] ).to.include( "m=audio" )
-      expect( ended ).to.be.true
+      expect( far.acks ).to.have.lengthOf( 1 )
+      expect( declinesall( far.acks[ 0 ] ) ).to.be.true
+      expect( far.ended ).to.be.true
 
       expect( leg.established ).to.be.false
       expect( leg.state.cleaned ).to.be.true
@@ -1130,6 +1169,86 @@ describe( "late negotiation - a leg hung up while its channel opens", function()
       expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
     } )
   } )
+
+  /* offers in the far end's 200 we cannot take */
+  const declined = [ {
+    "how": "offers no codec we can take",
+    "offer": [
+      "v=0",
+      "o=- 1608235282228 0 IN IP4 127.0.0.1",
+      "s=-",
+      "c=IN IP4 127.0.0.1",
+      "t=0 0",
+      "m=audio 21000 RTP/AVP 18",
+      "a=rtpmap:18 G729/8000",
+      "a=sendrecv"
+    ].join( "\r\n" ) + "\r\n",
+    "nochannel": false,
+    "cause": hangupcodes.INCOMPATIBLE_DESTINATION
+  }, {
+    "how": "offers a codec we take, but no channel can be opened for it",
+    "offer": progress().msg.body,
+    "nochannel": true,
+    "cause": hangupcodes.SERVER_ERROR
+  } ]
+
+  for( const { how, offer, nochannel, cause } of declined ) {
+    it( `the far end's 200 ${how}: it is ACKed declining the offer and the dialog ended, with no CANCEL, and newuac reports the leg failed`, async function() {
+
+      /*
+      Phone                 BV                   Gateway
+      |---------INVITE------>|                      |
+      |                      |---------INVITE------>| (no SDP)
+      |                      |<--------200 (offer)--|
+      |                      |-----ACK (port 0)---->|
+      |                      |---------BYE--------->|
+      */
+
+      await watched( async ( { opened, unhandled } ) => {
+        await countingcancels( async ( { cancels } ) => {
+          const srfscenario = new srf.srfscenario()
+          const { caller, sent } = await inbound( srfscenario )
+          const far = answerslate( srfscenario, offer )
+
+          if( nochannel ) projectrtp.openchannel = async () => {
+            throw new Error( "no media node" )
+          }
+
+          let confirmed = false
+          let failed = false
+          const leg = await caller.newuac( { "contact": "callto", "late": true }, {
+            "confirm": () => confirmed = true,
+            "fail": () => failed = true
+          } )
+          await sleep( 20 )
+
+          expect( unhandled ).to.have.lengthOf( 0 )
+
+          /* RFC 3261 13.2.2.4: a valid answer in the ACK, then a BYE */
+          expect( far.acks ).to.have.lengthOf( 1 )
+          expect( declinesall( far.acks[ 0 ] ) ).to.be.true
+          expect( far.acks[ 0 ] ).to.include( "m=audio 0 " )
+          expect( far.ended ).to.be.true
+          expect( cancels() ).to.equal( 0 )
+
+          expect( confirmed ).to.be.false
+          expect( failed ).to.be.true
+          expect( leg.established ).to.be.false
+          expect( leg.hangup_cause.sip ).to.equal( cause.sip )
+          expect( leg.state.cleaned ).to.be.true
+
+          /* what happens to the caller is the application's to decide */
+          expect( sent ).to.not.include( 200 )
+          expect( caller.destroyed ).to.be.false
+          await caller.hangup()
+          await sleep( 20 )
+
+          expect( opened.filter( ( c ) => !c.closed ) ).to.have.lengthOf( 0 )
+          expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
+        } )
+      } )
+    } )
+  }
 } )
 
 describe( "mix across media nodes - a call hung up while its channel moves", function() {
