@@ -929,8 +929,12 @@ describe( "call early - a 183 as a call hangs up", function() {
     |                      |<--------183 (w-sdp)--|
     |                      |  (mix fails)         |
     |                      |---------CANCEL------>|
-    |                      |<--------200----------| (crossed the CANCEL)
+    |                      |<--------200----------| (before drachtio saw the CANCEL)
     |                      |---------BYE--------->|
+
+    (When our CANCEL reaches drachtio first, drachtio-server sends the ACK
+    and BYE itself; the mock srf has no such server, so this is the case
+    where the BYE is ours.)
     */
 
     await watched( async ( { opened, unhandled } ) => {
