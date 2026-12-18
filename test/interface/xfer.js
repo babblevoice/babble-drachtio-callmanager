@@ -571,9 +571,10 @@ describe( "xfer - REFER challenged for auth", function() {
     /**
      * An answered inbound call with a second leg, the phone on which sends the
      * REFERs, and a record of anything that ends, transfers or auths that leg.
+     * @param { object } [ more ] - more callmanager options, e.g. a registrar
      */
-    async function twolegs() {
-      const srfscenario = new srf.srfscenario( options )
+    async function twolegs( more = {} ) {
+      const srfscenario = new srf.srfscenario( { ...options, ...more } )
 
       const c = await new Promise( ( resolve ) => {
         srfscenario.oncall( async ( call ) => { resolve( call ) } )
@@ -699,22 +700,24 @@ describe( "xfer - REFER challenged for auth", function() {
     } )
 
     /* SIP-328 */
-    it( "a REFER with credentials for a nonce the call didn't issue is challenged, stale=true, and the answer transfers", async function() {
+    it( "a REFER with credentials for a nonce nobody here gave is challenged with a new nonce, and the answer transfers", async function() {
       const { c, child, seen } = await twolegs()
 
-      /* the phone answers a challenge from elsewhere: its REGISTER's, say */
-      const registration = sipauth.create( true )
-      registration._realm = "dummy.com"
+      /* the phone answers a challenge nobody here gave: an old call's, say */
+      const old = sipauth.create( true )
+      old._realm = "dummy.com"
 
       const first = refer( "sip:alice@atlanta.example.com" )
       const second = refer( "sip:alice@atlanta.example.com" )
 
-      addcredentials( child, first.req, secret, registration )
+      addcredentials( child, first.req, secret, old )
       await child._dialog.callbacks.refer( first.req, first.res )
 
-      /* challenged afresh: the nonce is at fault, not the password */
+      /* challenged afresh rather than refused, with stale=false as for an
+         INVITE: the old answer is not checked */
       expect( first.sent ).to.deep.equal( [ 407 ] )
-      expect( first.msgs[ 0 ].headers[ "Proxy-Authenticate" ] ).to.include( "stale=true" )
+      expect( first.msgs[ 0 ].headers[ "Proxy-Authenticate" ] ).to.include( "stale=false" )
+      expect( first.msgs[ 0 ].headers[ "Proxy-Authenticate" ] ).to.not.include( old._nonce )
       expect( seen.failed ).to.equal( 0 )
       expect( seen.authstarts ).to.equal( 0 )
       bothup( c, child, seen )
@@ -723,6 +726,31 @@ describe( "xfer - REFER challenged for auth", function() {
       await child._dialog.callbacks.refer( second.req, second.res )
 
       expect( second.sent ).to.deep.equal( [ 202 ] )
+      expect( seen.authed ).to.equal( 1 )
+      expect( seen.failed ).to.equal( 0 )
+      expect( seen.referred ).to.equal( 1 )
+      expect( child.hangup_cause.reason ).to.equal( "BLIND_TRANSFER" )
+
+      await c.hangup()
+      child._onhangup( "wire" )
+    } )
+
+    it( "a REFER with credentials for the registrar's nonce is checked with its auth at once, and transfers", async function() {
+      /* the registrar's auth for the phone's registration */
+      const registration = sipauth.create( true )
+      registration._realm = "dummy.com"
+      const registrar = { getauth: () => registration }
+
+      const { c, child, seen } = await twolegs( { registrar } )
+
+      const only = refer( "sip:alice@atlanta.example.com" )
+      addcredentials( child, only.req, secret, registration )
+      await child._dialog.callbacks.refer( only.req, only.res )
+
+      /* no challenge: the phone's credentials answer the registrar's */
+      expect( only.sent ).to.deep.equal( [ 202 ] )
+      expect( child._auth ).to.equal( registration )
+      expect( seen.authstarts ).to.equal( 1 )
       expect( seen.authed ).to.equal( 1 )
       expect( seen.failed ).to.equal( 0 )
       expect( seen.referred ).to.equal( 1 )
