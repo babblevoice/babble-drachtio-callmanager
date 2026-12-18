@@ -405,14 +405,16 @@ describe( "xfer - REFER challenged for auth", function() {
 
     const res = new srf.res()
     const sent = []
+    const msgs = []
     let onfirst
     const first = new Promise( ( resolve ) => { onfirst = resolve } )
-    res.onsend( ( code ) => {
+    res.onsend( ( code, msg ) => {
       sent.push( code )
+      msgs.push( msg )
       onfirst( code )
     } )
 
-    return { req, res, sent, first }
+    return { req, res, sent, msgs, first }
   }
 
   /**
@@ -420,13 +422,14 @@ describe( "xfer - REFER challenged for auth", function() {
    * with a response worked out for this request.
    * @param { object } c - the call that challenged
    * @param { object } req
+   * @param { string } [ password ] - the phone's, if not the right one
    */
-  function addcredentials( c, req ) {
+  function addcredentials( c, req, password = secret ) {
     const a = c._auth
     const uri = "sip:" + username + "@" + a._realm
     const nc = "00000001"
     const cnonce = "0a4f113b"
-    const response = a.calcauthhash( username, secret, a._realm, uri, req.msg.method, cnonce, nc )
+    const response = a.calcauthhash( username, password, a._realm, uri, req.msg.method, cnonce, nc )
 
     req.set( a._responseheader,
       `Digest username="${username}", realm="${a._realm}", nonce="${a._nonce}", ` +
@@ -550,5 +553,189 @@ describe( "xfer - REFER challenged for auth", function() {
     await b_2._onhangup( "wire" )
     await a_1.hangup()
     await c_1.hangup()
+  } )
+
+  /*
+  SIP-326. A REFER that fails auth is refused on its own transaction, with a
+  403, and the call it was sent on stays up. It used to get no response at
+  all, and the transferor's leg was hung up with 403, as if it were an INVITE
+  failing auth. A challenge the phone never answers must not end the call
+  either: auth()'s 5 s timer used to hang it up with 408.
+  */
+  describe( "a REFER that fails auth leaves the call up", function() {
+
+    const wrong = "not" + secret
+
+    /**
+     * An answered inbound call with a second leg, the phone on which sends the
+     * REFERs, and a record of anything that ends, transfers or auths that leg.
+     */
+    async function twolegs() {
+      const srfscenario = new srf.srfscenario( options )
+
+      const c = await new Promise( ( resolve ) => {
+        srfscenario.oncall( async ( call ) => { resolve( call ) } )
+        srfscenario.inbound()
+      } )
+
+      await c.answer()
+      const child = await c.newuac( { "contact": "1000@dummy" } )
+
+      const seen = { "byes": 0, "referred": 0, "authstarts": 0, "authed": 0, "failed": 0 }
+      const destroy = child._dialog.destroy.bind( child._dialog )
+      child._dialog.destroy = ( ...args ) => {
+        seen.byes++
+        return destroy( ...args )
+      }
+
+      const em = srfscenario.options.em
+      em.on( "call.referred", () => seen.referred++ )
+      em.on( "call.auth.start", ( a ) => { if( a.call === child ) seen.authstarts++ } )
+      em.on( "call.authed", ( a ) => { if( a === child ) seen.authed++ } )
+      em.on( "call.authed.failed", ( a ) => { if( a === child ) seen.failed++ } )
+
+      return { c, child, seen }
+    }
+
+    /**
+     * Both legs are up, and nothing has ended the REFERs' leg.
+     * @param { object } c
+     * @param { object } child
+     * @param { object } seen
+     */
+    function bothup( c, child, seen ) {
+      expect( child.destroyedcancelledorhungup ).to.not.be.ok
+      expect( child.hangup_cause ).to.be.undefined
+      expect( seen.byes ).to.equal( 0 )
+      expect( c.destroyedcancelledorhungup ).to.not.be.ok
+    }
+
+    /**
+     * REFER #1 with no credentials, then, once it is challenged, REFER #2
+     * with the wrong password. Resolves once both handlers have finished.
+     * @param { object } child
+     */
+    async function badcredentials( child ) {
+      const first = refer( "sip:alice@atlanta.example.com" )
+      const second = refer( "sip:alice@atlanta.example.com" )
+
+      const firstdone = child._dialog.callbacks.refer( first.req, first.res )
+      await first.first
+
+      addcredentials( child, second.req, wrong )
+      await child._dialog.callbacks.refer( second.req, second.res )
+      await firstdone
+
+      return { first, second }
+    }
+
+    it( "a REFER with the wrong password, after a challenge, is answered 403", async function() {
+      const { c, child, seen } = await twolegs()
+
+      const { first, second } = await badcredentials( child )
+
+      expect( first.sent ).to.deep.equal( [ 407 ] )
+      expect( second.sent ).to.deep.equal( [ 403 ] )
+      expect( seen.failed ).to.equal( 1 )
+      /* the leg stays up, so it must not take on a user whose password failed */
+      expect( seen.authstarts ).to.equal( 0 )
+      expect( seen.referred ).to.equal( 0 )
+      bothup( c, child, seen )
+
+      await c.hangup()
+    } )
+
+    it( "a REFER with the wrong password, and no challenge first, is answered 403", async function() {
+      const { c, child, seen } = await twolegs()
+
+      const only = refer( "sip:alice@atlanta.example.com" )
+      addcredentials( child, only.req, wrong )
+      await child._dialog.callbacks.refer( only.req, only.res )
+
+      expect( only.sent ).to.deep.equal( [ 403 ] )
+      expect( seen.failed ).to.equal( 1 )
+      expect( seen.authstarts ).to.equal( 0 )
+      expect( seen.referred ).to.equal( 0 )
+      bothup( c, child, seen )
+
+      await c.hangup()
+    } )
+
+    it( "a REFER whose nonce has gone stale is challenged again, and the answer to that transfers", async function() {
+      const { c, child, seen } = await twolegs()
+
+      const first = refer( "sip:alice@atlanta.example.com" )
+      const second = refer( "sip:alice@atlanta.example.com" )
+      const third = refer( "sip:alice@atlanta.example.com" )
+
+      const firstdone = child._dialog.callbacks.refer( first.req, first.res )
+      await first.first
+
+      /* the nonce has been used as often as auth allows */
+      child._auth._nonceuses = child._auth._maxcnonces + 1
+      addcredentials( child, second.req )
+      await child._dialog.callbacks.refer( second.req, second.res )
+
+      expect( second.sent ).to.deep.equal( [ 407 ] )
+      expect( second.msgs[ 0 ].headers[ "Proxy-Authenticate" ] ).to.include( "stale=true" )
+      bothup( c, child, seen )
+
+      addcredentials( child, third.req )
+      await child._dialog.callbacks.refer( third.req, third.res )
+      await firstdone
+
+      expect( first.sent ).to.deep.equal( [ 407 ] )
+      expect( third.sent ).to.deep.equal( [ 202 ] )
+      expect( seen.authstarts ).to.equal( 1 )
+      expect( seen.authed ).to.equal( 1 )
+      expect( seen.failed ).to.equal( 0 )
+      expect( seen.referred ).to.equal( 1 )
+      expect( child.hangup_cause.reason ).to.equal( "BLIND_TRANSFER" )
+
+      await c.hangup()
+      child._onhangup( "wire" )
+    } )
+
+    it( "a REFER that cannot be challenged (no domain in its From) is answered 403", async function() {
+      const { c, child, seen } = await twolegs()
+
+      const only = refer( "sip:alice@atlanta.example.com" )
+      only.req.setparsedheader( "from", { "uri": "sip:1000@10.0.0.5", "params": { "tag": "767sf76wew" } } )
+
+      /* the race: before the fix, nothing answered this REFER until auth's timer fired */
+      const handled = child._dialog.callbacks.refer( only.req, only.res )
+      await Promise.race( [ handled, new Promise( ( resolve ) => setTimeout( resolve, 200 ) ) ] )
+
+      expect( only.sent ).to.deep.equal( [ 403 ] )
+      expect( seen.referred ).to.equal( 0 )
+      bothup( c, child, seen )
+
+      await c.hangup()
+      await handled
+    } )
+
+    it( "no auth timer ends the call after a REFER challenge, never answered or answered with the wrong password", async function() {
+      /* auth()'s timer is 5 s: wait past it */
+      this.timeout( 8000 )
+      this.slow( 7000 )
+
+      const unanswered = await twolegs()
+      const challenge = refer( "sip:alice@atlanta.example.com" )
+      const handled = unanswered.child._dialog.callbacks.refer( challenge.req, challenge.res )
+      await challenge.first
+
+      const refused = await twolegs()
+      await badcredentials( refused.child )
+
+      await new Promise( ( resolve ) => setTimeout( resolve, 5500 ) )
+
+      expect( challenge.sent ).to.deep.equal( [ 407 ] )
+      bothup( unanswered.c, unanswered.child, unanswered.seen )
+      bothup( refused.c, refused.child, refused.seen )
+
+      await unanswered.c.hangup()
+      await refused.c.hangup()
+      await handled
+    } )
   } )
 } )
