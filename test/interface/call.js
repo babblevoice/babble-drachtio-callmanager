@@ -19,11 +19,29 @@ before( async () => {
   await projectrtp.run()
 } )
 
+/*
+  Mocha does not fail a test on an unhandled rejection, so tests that check
+  nothing is left to reject with no one waiting watch for them here. The
+  listener goes after each test, whether it passed or not.
+*/
+let unhandledlistener
+function watchunhandled() {
+  const seen = []
+  unhandledlistener = ( e ) => seen.push( e )
+  process.on( "unhandledRejection", unhandledlistener )
+  return seen
+}
+function unwatchunhandled() {
+  if( unhandledlistener ) process.off( "unhandledRejection", unhandledlistener )
+  unhandledlistener = undefined
+}
+
 /* All call objects should be created by the framework - but we create them to test */
 
 describe( "call object", function() {
 
   afterEach( function() {
+    unwatchunhandled()
     clearcallmanager()
   } )
 
@@ -1170,6 +1188,140 @@ describe( "call object", function() {
     expect( c.hangup_cause.src ).to.equal( "us" )
     expect( c.state.destroyed ).to.equal( true )
     expect( c.state.authed ).to.equal( false )
+  } )
+
+  it( "uas.newuac - a From with no realm ends the call at once (SIP-305)", async function() {
+
+    const options = {
+      "userlookup": async () => {}
+    }
+
+    const srfscenario = new srf.srfscenario( options )
+
+    let failedevent = false
+    srfscenario.options.em.on( "call.authed.failed", () => failedevent = true )
+
+    /* the auth promise must not be left for the cleanup in hangup to reject */
+    const unhandled = watchunhandled()
+
+    const sent = []
+    const { c, error, ms } = await new Promise( ( resolve ) => {
+      srfscenario.oncall( async ( call ) => {
+        /* a phone set up with SIP domain "albanyhousemedical" rather than
+          "albanyhousemedical.babblevoice.com": auth cannot challenge it */
+        call._req.setparsedheader( "from", { "params": { "tag": "767sf76wew" }, "uri": "sip:1014@albanyhousemedical", "host": "albanyhousemedical" } )
+        call._res.onsend( ( code ) => sent.push( code ) )
+
+        const started = Date.now()
+        try {
+          await call.auth()
+          resolve( { c: call, error: undefined, ms: Date.now() - started } )
+        } catch( e ) {
+          resolve( { c: call, error: e, ms: Date.now() - started } )
+        }
+      } )
+      srfscenario.inbound()
+    } )
+
+    /* straight away, not after the 5 second auth timer */
+    expect( ms ).to.be.below( 1000 )
+    expect( error ).to.be.an( "error" )
+    expect( error.name ).to.equal( "SipError" )
+    expect( error.code ).to.equal( 403 )
+    expect( error.message ).to.equal( "Unknown domain" )
+    expect( failedevent ).to.be.true
+
+    expect( sent ).to.include( 403 )
+    expect( sent ).to.not.include( 407 )
+
+    await c.waitforhangup()
+    await new Promise( ( resolve ) => setImmediate( resolve ) )
+    unwatchunhandled()
+
+    expect( c.hangup_cause.reason ).to.equal( "FORBIDDEN" )
+    expect( c.hangup_cause.src ).to.equal( "us" )
+    expect( c.state.destroyed ).to.equal( true )
+    expect( c.state.authed ).to.equal( false )
+    expect( unhandled ).to.deep.equal( [] )
+  } )
+
+  it( "uas.newuac - a stale nonce answered from a From with no realm fails the call at once (SIP-305)", async function() {
+
+    const options = {
+      "userlookup": async ( username, realm ) => {
+        return {
+          "secret": "zanzibar",
+          "username": username,
+          "realm": realm
+        }
+      }
+    }
+
+    const srfscenario = new srf.srfscenario( options )
+
+    let failedevent = false
+    srfscenario.options.em.on( "call.authed.failed", () => failedevent = true )
+
+    /* the auth promise must not be left for the cleanup in hangup to reject */
+    const unhandled = watchunhandled()
+
+    const sent = []
+    const { c, error, ms } = await new Promise( ( resolve ) => {
+      srfscenario.oncall( async ( call ) => {
+        call._req.setparsedheader( "from", { "params": { "tag": "767sf76wew" }, "uri": "sip:bob@biloxi.com", "host": "biloxi.com" } )
+
+        let started
+        call._res.onsend( ( code, msg ) => {
+          sent.push( code )
+          if( 1 !== sent.length ) return
+
+          /* The phone answers the 407, but its nonce has been used too often
+            (so it is stale) and its From has lost the domain's dots: no new
+            challenge can be made, so the call must fail now rather than wait
+            for an answer that will not come. */
+          let answer = msg.headers[ "Proxy-Authenticate" ]
+          answer += ", username=\"bob\", nc=00000001,cnonce=\"0a4f113b\","
+          answer += " uri=\"sip:bob@biloxi.com\","
+          answer += " response=\"89eb0059246c02b2f6ee02c7961d5ea\""
+          srfscenario.req.set( "Proxy-Authorization", answer )
+          srfscenario.req.setparsedheader( "from", { "params": { "tag": "767sf76wew" }, "uri": "sip:bob@biloxi", "host": "biloxi" } )
+          call._auth._maxcnonces = -1
+
+          started = Date.now()
+          call._onauth( srfscenario.req, srfscenario.res )
+        } )
+
+        try {
+          await call.auth()
+          resolve( { c: call, error: undefined, ms: Date.now() - started } )
+        } catch( e ) {
+          resolve( { c: call, error: e, ms: Date.now() - started } )
+        }
+      } )
+      srfscenario.inbound()
+    } )
+
+    expect( ms ).to.be.below( 1000 )
+    expect( error ).to.be.an( "error" )
+    expect( error.name ).to.equal( "SipError" )
+    expect( error.code ).to.equal( 403 )
+    expect( error.message ).to.equal( "Bad Auth" )
+    expect( failedevent ).to.be.true
+
+    /* one challenge, then 403 (from auth 1.3.2, or from the hangup) */
+    expect( sent[ 0 ] ).to.equal( 407 )
+    expect( sent.slice( 1 ) ).to.include( 403 )
+    expect( sent.slice( 1 ) ).to.not.include( 407 )
+
+    await c.waitforhangup()
+    await new Promise( ( resolve ) => setImmediate( resolve ) )
+    unwatchunhandled()
+
+    expect( c.hangup_cause.reason ).to.equal( "FORBIDDEN" )
+    expect( c.hangup_cause.src ).to.equal( "us" )
+    expect( c.state.destroyed ).to.equal( true )
+    expect( c.state.authed ).to.equal( false )
+    expect( unhandled ).to.deep.equal( [] )
   } )
 
   it( "uas.newuac - caller id set correctly", async function() {
