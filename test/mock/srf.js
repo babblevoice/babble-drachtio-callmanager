@@ -386,8 +386,10 @@ class srf {
     this._createuaccount = 0
   }
 
-  use( method ) {
+  use( method, cb ) {
     expect( method ).to.equal( "invite" )
+    /* the callmanager's INVITE handler, for a test that sends INVITEs through it */
+    this.oninvite = cb
   }
 
   async createUAC( contact, options, callbacks ) {

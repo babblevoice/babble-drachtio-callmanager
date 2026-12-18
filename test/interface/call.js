@@ -1669,6 +1669,104 @@ describe( "call object", function() {
 
       await c.hangup()
     } )
+
+    it( "an INVITE resent after a 484 with the old nonce is a new call, challenged with a new nonce", async function() {
+      /*
+        Seen on hot from Poly phones: the answer to our challenge gets 484, and
+        the phone resends the INVITE on the same Call-ID with the same nonce
+        (nc=2). The 484 ended the first call, so the resend is a new call that
+        never gave that nonce.
+      */
+      const srfscenario = new srf.srfscenario( { ...options, "registrar": { getauth: () => undefined } } )
+      const cm = callmanager.callmanager( srfscenario.options )
+
+      const calls = []
+      const results = []
+      cm.on( "call.in", async ( c ) => {
+        calls.push( c )
+        try {
+          await c.auth()
+          results.push( "authed" )
+        } catch( e ) {
+          results.push( e.code )
+        }
+      } )
+
+      const sent = []
+
+      /**
+       * Send an INVITE on our Call-ID through the callmanager, as drachtio would.
+       * @param { number } cseq
+       * @param { string } [ proxyauth ]
+       */
+      function invite( cseq, proxyauth ) {
+        const req = new srf.req( new srf.options() )
+        req.msg.uri = "sip:bob@biloxi.com"
+        req.set( "cseq", cseq + " INVITE" )
+        req.setparsedheader( "call-id", "resent-after-484" )
+        req.setparsedheader( "from", { "params": { "tag": "767sf76wew" }, "uri": "sip:bob@biloxi.com", "host": "biloxi.com" } )
+        if( proxyauth ) req.set( "Proxy-Authorization", proxyauth )
+
+        const res = new srf.res()
+        res.onsend( ( code, msg ) => sent.push( { cseq, code, msg } ) )
+        srfscenario.options.srf.oninvite( req, res, () => {} )
+      }
+
+      /**
+       * @param { function } done
+       */
+      async function waitfor( done ) {
+        for( let i = 0; 200 > i && !done(); i++ ) await new Promise( ( resolve ) => setTimeout( resolve, 5 ) )
+      }
+
+      /**
+       * The final response to this CSeq.
+       * @param { number } cseq
+       */
+      async function final( cseq ) {
+        await waitfor( () => sent.some( ( s ) => s.cseq === cseq && 200 <= s.code ) )
+        return sent.find( ( s ) => s.cseq === cseq && 200 <= s.code )
+      }
+
+      /**
+       * The answer to a challenge, as the phone works it out.
+       * @param { object } c - the call that challenged
+       * @param { string } nc
+       */
+      function answer( c, nc ) {
+        return c._auth.calcauthhash( "bob", "zanzibar", "biloxi.com", "sip:bob@biloxi.com", "INVITE", "0a4f113b", nc )
+      }
+
+      /* the first call is challenged, the answer passes, and the number is incomplete */
+      invite( 1 )
+      const first = await final( 1 )
+      expect( first.code ).to.equal( 407 )
+      const { n, o } = challenge( first.msg )
+
+      invite( 2, credentials( answer( calls[ 0 ], "00000001" ), n, o ) )
+      await waitfor( () => 1 === results.length )
+      expect( results ).to.deep.equal( [ "authed" ] )
+      await calls[ 0 ].hangup( callmanager.hangupcodes.INVALID_NUMBER_FORMAT )
+      expect( ( await final( 2 ) ).code ).to.equal( 484 )
+
+      /* the phone resends on the same Call-ID with the same nonce */
+      invite( 3, credentials( answer( calls[ 0 ], "00000002" ), n, o, "00000002" ) )
+      const third = await final( 3 )
+
+      expect( calls ).to.have.lengthOf( 2 )
+      expect( calls[ 1 ] ).to.not.equal( calls[ 0 ] )
+      expect( third.code ).to.equal( 407 )
+      const again = challenge( third.msg )
+      expect( again.n ).to.not.equal( n )
+
+      /* and the new call is authed once the phone answers that */
+      invite( 4, credentials( answer( calls[ 1 ], "00000001" ), again.n, again.o ) )
+      await waitfor( () => 2 === results.length )
+      expect( results ).to.deep.equal( [ "authed", "authed" ] )
+      expect( calls[ 1 ].state.authed ).to.be.true
+
+      await calls[ 1 ].hangup()
+    } )
   } )
 
   it( "uas.newuac - a From with no realm ends the call at once (SIP-305)", async function() {
