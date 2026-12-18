@@ -640,13 +640,104 @@ used to end in a TypeError reading channels.audio, reported unhandled and
 then thrown out of newuac - the caller was hung up with a 500, and a far end
 answering after it had a dialog nobody ended.
 
+SIP-325. An audio channel that finishes opening after its call has hung up
+arrived after _onhangup had closed the channels it knew of, and was never
+closed.
+
 These run on the in-process projectrtp (root hooks in test/interface/call.js).
 */
-describe( "call early - a 183 as a call hangs up", function() {
 
-  const hangupcodes = callmanager.hangupcodes
-  const projectrtp = callmanager.projectrtp
-  const callstore = require( "../../lib/store.js" )
+const hangupcodes = callmanager.hangupcodes
+const projectrtp = callmanager.projectrtp
+const callstore = require( "../../lib/store.js" )
+
+/**
+ * @param { number } ms
+ * @returns { Promise }
+ */
+function sleep( ms ) {
+  return new Promise( ( resolve ) => setTimeout( resolve, ms ) )
+}
+
+/**
+ * The far end's 183 Session Progress, with SDP.
+ * @returns { object }
+ */
+function progress() {
+  return {
+    "status": 183,
+    "get": () => "INVITE, UPDATE, OPTIONS",
+    "msg": {
+      "body": [
+        "v=0",
+        "o=- 1608235282228 0 IN IP4 127.0.0.1",
+        "s=-",
+        "c=IN IP4 127.0.0.1",
+        "t=0 0",
+        "m=audio 21000 RTP/AVP 0 101",
+        "a=rtpmap:101 telephone-event/8000",
+        "a=fmtp:101 0-16",
+        "a=sendrecv"
+      ].join( "\r\n" ) + "\r\n"
+    }
+  }
+}
+
+/**
+ * Run test with a record of every channel opened, and whether it was
+ * closed, and of every rejection left unhandled. A channel opened from
+ * another (chan.openchannel) is bound to projectrtp.openchannel as it is
+ * created, so this sees those too.
+ * @param { function( { opened: Array< { closed: boolean } >, unhandled: Array } ): Promise } test
+ * @returns { Promise }
+ */
+async function watched( test ) {
+  const opened = []
+  const unhandled = []
+  const onunhandled = ( e ) => unhandled.push( e )
+  const realopen = projectrtp.openchannel
+
+  projectrtp.openchannel = async function( ...args ) {
+    const chan = await realopen.apply( this, args )
+    if( chan ) {
+      const entry = { "closed": false }
+      opened.push( entry )
+      const realclose = chan.close
+      chan.close = ( ...a ) => {
+        entry.closed = true
+        return realclose( ...a )
+      }
+    }
+    return chan
+  }
+  process.on( "unhandledRejection", onunhandled )
+
+  try {
+    await test( { opened, unhandled } )
+  } finally {
+    process.off( "unhandledRejection", onunhandled )
+    // eslint-disable-next-line require-atomic-updates
+    projectrtp.openchannel = realopen
+  }
+}
+
+/**
+ * An inbound call (the caller), and every response sent to it.
+ * @param { object } srfscenario
+ * @returns { Promise< { caller: object, sent: Array< number > } > }
+ */
+async function inbound( srfscenario ) {
+  const caller = await new Promise( ( resolve ) => {
+    srfscenario.oncall( async ( c ) => resolve( c ) )
+    srfscenario.inbound()
+  } )
+
+  const sent = []
+  srfscenario.res.onsend( ( code ) => sent.push( code ) )
+  return { caller, sent }
+}
+
+describe( "call early - a 183 as a call hangs up", function() {
 
   afterEach( function() {
     clearcallmanager()
@@ -655,92 +746,6 @@ describe( "call early - a 183 as a call hangs up", function() {
   beforeEach( function() {
     clearcallmanager()
   } )
-
-  /**
-   * @param { number } ms
-   * @returns { Promise }
-   */
-  function sleep( ms ) {
-    return new Promise( ( resolve ) => setTimeout( resolve, ms ) )
-  }
-
-  /**
-   * The far end's 183 Session Progress, with SDP.
-   * @returns { object }
-   */
-  function progress() {
-    return {
-      "status": 183,
-      "get": () => "INVITE, UPDATE, OPTIONS",
-      "msg": {
-        "body": [
-          "v=0",
-          "o=- 1608235282228 0 IN IP4 127.0.0.1",
-          "s=-",
-          "c=IN IP4 127.0.0.1",
-          "t=0 0",
-          "m=audio 21000 RTP/AVP 0 101",
-          "a=rtpmap:101 telephone-event/8000",
-          "a=fmtp:101 0-16",
-          "a=sendrecv"
-        ].join( "\r\n" ) + "\r\n"
-      }
-    }
-  }
-
-  /**
-   * Run test with a record of every channel opened, and whether it was
-   * closed, and of every rejection left unhandled. A channel opened from
-   * another (chan.openchannel) is bound to projectrtp.openchannel as it is
-   * created, so this sees those too.
-   * @param { function( { opened: Array< { closed: boolean } >, unhandled: Array } ): Promise } test
-   * @returns { Promise }
-   */
-  async function watched( test ) {
-    const opened = []
-    const unhandled = []
-    const onunhandled = ( e ) => unhandled.push( e )
-    const realopen = projectrtp.openchannel
-
-    projectrtp.openchannel = async function( ...args ) {
-      const chan = await realopen.apply( this, args )
-      if( chan ) {
-        const entry = { "closed": false }
-        opened.push( entry )
-        const realclose = chan.close
-        chan.close = ( ...a ) => {
-          entry.closed = true
-          return realclose( ...a )
-        }
-      }
-      return chan
-    }
-    process.on( "unhandledRejection", onunhandled )
-
-    try {
-      await test( { opened, unhandled } )
-    } finally {
-      process.off( "unhandledRejection", onunhandled )
-      // eslint-disable-next-line require-atomic-updates
-      projectrtp.openchannel = realopen
-    }
-  }
-
-  /**
-   * An inbound call (the caller), and every response sent to it.
-   * @param { object } srfscenario
-   * @returns { Promise< { caller: object, sent: Array< number > } > }
-   */
-  async function inbound( srfscenario ) {
-    const caller = await new Promise( ( resolve ) => {
-      srfscenario.oncall( async ( c ) => resolve( c ) )
-      srfscenario.inbound()
-    } )
-
-    const sent = []
-    srfscenario.res.onsend( ( code ) => sent.push( code ) )
-    return { caller, sent }
-  }
 
   /* the ways a leg goes as its 183 is handled */
   const leggoes = [ {
@@ -967,6 +972,60 @@ describe( "call early - a 183 as a call hangs up", function() {
       await caller.hangup()
       await sleep( 50 )
 
+      expect( opened.filter( ( c ) => !c.closed ) ).to.have.lengthOf( 0 )
+      expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
+    } )
+  } )
+} )
+
+describe( "newuac - a leg hung up while its channel opens", function() {
+
+  afterEach( function() {
+    clearcallmanager()
+  } )
+
+  beforeEach( function() {
+    clearcallmanager()
+  } )
+
+  it( "the caller cancels as its leg is created: the leg's channel that arrives afterwards is closed, and no INVITE is sent", async function() {
+
+    await watched( async ( { opened, unhandled } ) => {
+      const srfscenario = new srf.srfscenario()
+      const { caller } = await inbound( srfscenario )
+
+      /* hold the leg's channel back until the caller (and so the leg) has gone */
+      let release
+      const gate = new Promise( ( resolve ) => release = resolve )
+      let reached
+      const waiting = new Promise( ( resolve ) => reached = resolve )
+
+      const tracked = projectrtp.openchannel
+      projectrtp.openchannel = async function( ...args ) {
+        const chan = await tracked.apply( this, args )
+        reached()
+        await gate
+        return chan
+      }
+
+      let failed = false
+      const newuacdone = caller.newuac( { "contact": "callto" }, { "fail": () => failed = true } )
+
+      await waiting
+      caller._oncanceled()
+      await caller.waitforhangup()
+      release()
+
+      const leg = await newuacdone
+      await sleep( 50 )
+
+      expect( unhandled ).to.have.lengthOf( 0 )
+      expect( failed ).to.be.true
+      expect( leg.state.cleaned ).to.be.true
+      expect( leg.channels.audio ).to.be.undefined
+      expect( srfscenario.options.srf._createuaccount ).to.equal( 0 )
+
+      expect( opened ).to.have.lengthOf( 1 )
       expect( opened.filter( ( c ) => !c.closed ) ).to.have.lengthOf( 0 )
       expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
     } )
