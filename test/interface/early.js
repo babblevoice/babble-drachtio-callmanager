@@ -631,3 +631,344 @@ a=sendrecv`.replace(/(\r\n|\n|\r)/gm, "\r\n")
   } )
 
 } )
+
+/*
+SIP-315. The far end's 183 is handled (call._onearly) alongside the INVITE,
+and either call can hang up, or have its channel closed, while that runs:
+the leg's ring timer, the caller's CANCEL, the media node. Each of these
+used to end in a TypeError reading channels.audio, reported unhandled and
+then thrown out of newuac - the caller was hung up with a 500, and a far end
+answering after it had a dialog nobody ended.
+
+These run on the in-process projectrtp (root hooks in test/interface/call.js).
+*/
+describe( "call early - a 183 as a call hangs up", function() {
+
+  const hangupcodes = callmanager.hangupcodes
+  const projectrtp = callmanager.projectrtp
+  const callstore = require( "../../lib/store.js" )
+
+  afterEach( function() {
+    clearcallmanager()
+  } )
+
+  beforeEach( function() {
+    clearcallmanager()
+  } )
+
+  /**
+   * @param { number } ms
+   * @returns { Promise }
+   */
+  function sleep( ms ) {
+    return new Promise( ( resolve ) => setTimeout( resolve, ms ) )
+  }
+
+  /**
+   * The far end's 183 Session Progress, with SDP.
+   * @returns { object }
+   */
+  function progress() {
+    return {
+      "status": 183,
+      "get": () => "INVITE, UPDATE, OPTIONS",
+      "msg": {
+        "body": [
+          "v=0",
+          "o=- 1608235282228 0 IN IP4 127.0.0.1",
+          "s=-",
+          "c=IN IP4 127.0.0.1",
+          "t=0 0",
+          "m=audio 21000 RTP/AVP 0 101",
+          "a=rtpmap:101 telephone-event/8000",
+          "a=fmtp:101 0-16",
+          "a=sendrecv"
+        ].join( "\r\n" ) + "\r\n"
+      }
+    }
+  }
+
+  /**
+   * Run test with a record of every channel opened, and whether it was
+   * closed, and of every rejection left unhandled. A channel opened from
+   * another (chan.openchannel) is bound to projectrtp.openchannel as it is
+   * created, so this sees those too.
+   * @param { function( { opened: Array< { closed: boolean } >, unhandled: Array } ): Promise } test
+   * @returns { Promise }
+   */
+  async function watched( test ) {
+    const opened = []
+    const unhandled = []
+    const onunhandled = ( e ) => unhandled.push( e )
+    const realopen = projectrtp.openchannel
+
+    projectrtp.openchannel = async function( ...args ) {
+      const chan = await realopen.apply( this, args )
+      if( chan ) {
+        const entry = { "closed": false }
+        opened.push( entry )
+        const realclose = chan.close
+        chan.close = ( ...a ) => {
+          entry.closed = true
+          return realclose( ...a )
+        }
+      }
+      return chan
+    }
+    process.on( "unhandledRejection", onunhandled )
+
+    try {
+      await test( { opened, unhandled } )
+    } finally {
+      process.off( "unhandledRejection", onunhandled )
+      // eslint-disable-next-line require-atomic-updates
+      projectrtp.openchannel = realopen
+    }
+  }
+
+  /**
+   * An inbound call (the caller), and every response sent to it.
+   * @param { object } srfscenario
+   * @returns { Promise< { caller: object, sent: Array< number > } > }
+   */
+  async function inbound( srfscenario ) {
+    const caller = await new Promise( ( resolve ) => {
+      srfscenario.oncall( async ( c ) => resolve( c ) )
+      srfscenario.inbound()
+    } )
+
+    const sent = []
+    srfscenario.res.onsend( ( code ) => sent.push( code ) )
+    return { caller, sent }
+  }
+
+  /* the ways a leg goes as its 183 is handled */
+  const leggoes = [ {
+    "how": "hung up by its ring timer as its 183 arrives",
+    "go": ( leg ) => leg.hangup( hangupcodes.REQUEST_TIMEOUT ),
+    "whileopening": false
+  }, {
+    "how": "hung up by its ring timer while the caller's early channel opens",
+    "go": ( leg ) => leg.hangup( hangupcodes.REQUEST_TIMEOUT ),
+    "whileopening": true
+  }, {
+    /* the media node closes its channel under it (#handlechannelevclose),
+       and the caller's early answer then finds no channel to mix: "Cannot
+       read properties of undefined (reading 'mix')", as seen in production */
+    "how": "with its channel closed by the media node while the caller's early channel opens",
+    "go": ( leg ) => leg.channels.audio.close(),
+    "whileopening": true
+  } ]
+
+  for( const { how, go, whileopening } of leggoes ) {
+    it( `a leg ${how}: newuac resolves, the caller stays up and no channel is left open`, async function() {
+
+      /*
+      Phone                 BV                   Gateway
+      |---------INVITE------>|                      |
+      |                      |---------INVITE------>|
+      |                      |<--------183 (w-sdp)--|
+      |                      |   (the leg goes)     |
+      |                      |---------CANCEL------>|
+      |                      |<--------487----------|
+      */
+
+      await watched( async ( { opened, unhandled } ) => {
+        const srfscenario = new srf.srfscenario()
+        const { caller, sent } = await inbound( srfscenario )
+
+        let leg
+        srfscenario.oncreateUAC( async ( contact, options, callbacks ) => {
+          if( whileopening ) {
+            /* the caller's early channel is opened from the leg's
+               (#openrelatedchannel): the leg goes, and its channel's close
+               event is handled, before that open returns */
+            const realopen = leg.channels.audio.openchannel
+            leg.channels.audio.openchannel = async ( ...args ) => {
+              const chan = await realopen( ...args )
+              go( leg )
+              for( let i = 0; 100 > i && leg.channels.audio; i++ ) await sleep( 5 )
+              return chan
+            }
+            callbacks.cbProvisional( progress() )
+          } else {
+            callbacks.cbProvisional( progress() )
+            go( leg )
+          }
+          await sleep( 100 )
+          throw { "status": 487 }
+        } )
+
+        const result = await caller.newuac( { "contact": "callto" }, { "early": ( c ) => leg = c } )
+        await sleep( 50 )
+
+        expect( unhandled ).to.have.lengthOf( 0 )
+        expect( result ).to.equal( leg )
+        expect( leg.destroyedcancelledorhungup ).to.be.true
+
+        /* the caller is left to its owner: no 500, and no early media from a
+           leg that has gone */
+        expect( caller.destroyedcancelledorhungup ).to.be.false
+        expect( sent ).to.not.include( 500 )
+        expect( sent ).to.not.include( 183 )
+
+        await caller.hangup()
+        await sleep( 50 )
+
+        expect( opened.length ).to.be.above( 0 )
+        expect( opened.filter( ( c ) => !c.closed ) ).to.have.lengthOf( 0 )
+        expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
+      } )
+    } )
+  }
+
+  it( "the caller cancels while its early channel opens: the channel that arrives afterwards is closed, not kept", async function() {
+
+    /*
+    Phone                 BV                   Gateway
+    |---------INVITE------>|                      |
+    |                      |---------INVITE------>|
+    |                      |<--------183 (w-sdp)--|
+    |                      | (caller's channel    |
+    |---------CANCEL------>|  still opening)      |
+    |                      |---------CANCEL------>|
+    |                      |<--------487----------|
+    */
+
+    await watched( async ( { opened, unhandled } ) => {
+      const srfscenario = new srf.srfscenario()
+      const { caller, sent } = await inbound( srfscenario )
+
+      let release
+      const gate = new Promise( ( resolve ) => release = resolve )
+      let reached
+      const waiting = new Promise( ( resolve ) => reached = resolve )
+
+      let leg
+      srfscenario.oncreateUAC( async ( contact, options, callbacks ) => {
+        /* the caller's channel is opened from the leg's (#openrelatedchannel):
+           hold it back until the caller has gone */
+        const realopen = leg.channels.audio.openchannel
+        leg.channels.audio.openchannel = async ( ...args ) => {
+          const chan = await realopen( ...args )
+          reached()
+          await gate
+          return chan
+        }
+
+        callbacks.cbProvisional( progress() )
+        await waiting
+
+        caller._oncanceled()
+        await caller.waitforhangup()
+        release()
+
+        await sleep( 50 )
+        throw { "status": 487 }
+      } )
+
+      await caller.newuac( { "contact": "callto" }, { "early": ( c ) => leg = c } )
+      await sleep( 50 )
+
+      expect( unhandled ).to.have.lengthOf( 0 )
+      expect( caller.state.cleaned ).to.be.true
+      expect( leg.state.cleaned ).to.be.true
+      expect( sent ).to.not.include( 500 )
+      expect( sent ).to.not.include( 183 )
+
+      /* the leg's and the caller's late one */
+      expect( opened ).to.have.lengthOf( 2 )
+      expect( opened.filter( ( c ) => !c.closed ) ).to.have.lengthOf( 0 )
+      expect( caller.channels.audio ).to.be.undefined
+      expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
+    } )
+  } )
+
+  it( "a hung-up caller is not answered early: no channel is opened for it", async function() {
+
+    await watched( async ( { opened, unhandled } ) => {
+      const srfscenario = new srf.srfscenario()
+      const { caller, sent } = await inbound( srfscenario )
+
+      let leg
+      srfscenario.oncreateUAC( async ( contact, options, callbacks ) => {
+        /* we hang the caller up (not the wire: its leg is left to us) just
+           before the far end's 183 is handled */
+        await caller.hangup( hangupcodes.NORMAL_CLEARING )
+        callbacks.cbProvisional( progress() )
+        await sleep( 50 )
+        throw { "status": 487 }
+      } )
+
+      await caller.newuac( { "contact": "callto" }, { "early": ( c ) => leg = c } )
+      await sleep( 50 )
+
+      expect( unhandled ).to.have.lengthOf( 0 )
+      expect( sent ).to.not.include( 183 )
+      expect( caller.channels.audio ).to.be.undefined
+      /* the leg's channel only */
+      expect( opened ).to.have.lengthOf( 1 )
+
+      await leg.hangup()
+      await sleep( 50 )
+      expect( opened.filter( ( c ) => !c.closed ) ).to.have.lengthOf( 0 )
+    } )
+  } )
+
+  it( "the far end answers a leg whose early media failed: the leg is hung up and the dialog ended", async function() {
+
+    /*
+    Phone                 BV                   Gateway
+    |---------INVITE------>|                      |
+    |                      |---------INVITE------>|
+    |                      |<--------183 (w-sdp)--|
+    |                      |  (mix fails)         |
+    |                      |---------CANCEL------>|
+    |                      |<--------200----------| (crossed the CANCEL)
+    |                      |---------BYE--------->|
+    */
+
+    await watched( async ( { opened, unhandled } ) => {
+      const srfscenario = new srf.srfscenario()
+      const { caller, sent } = await inbound( srfscenario )
+
+      let leg
+      let dialogended = false
+      srfscenario.oncreateUAC( async ( contact, options, callbacks ) => {
+        leg.channels.audio.mix = async () => { throw new Error( "mix failed" ) }
+        callbacks.cbProvisional( progress() )
+        await sleep( 50 )
+
+        const dialog = new srf.dialog()
+        dialog.on( "destroy", () => dialogended = true )
+        return dialog
+      } )
+
+      let failed = false
+      const result = await caller.newuac( { "contact": "callto" }, {
+        "early": ( c ) => leg = c,
+        "fail": () => failed = true
+      } )
+      await sleep( 50 )
+
+      expect( unhandled ).to.have.lengthOf( 0 )
+      expect( result ).to.equal( leg )
+      expect( failed ).to.be.true
+      expect( leg.hangup_cause.reason ).to.equal( "SERVER_ERROR" )
+      expect( leg.established ).to.be.false
+      expect( leg._dialog ).to.be.undefined
+      expect( dialogended ).to.be.true
+
+      /* the caller was never told of early media, and is left to its owner */
+      expect( caller.destroyedcancelledorhungup ).to.be.false
+      expect( sent ).to.not.include( 183 )
+      expect( sent ).to.not.include( 500 )
+
+      await caller.hangup()
+      await sleep( 50 )
+
+      expect( opened.filter( ( c ) => !c.closed ) ).to.have.lengthOf( 0 )
+      expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
+    } )
+  } )
+} )
