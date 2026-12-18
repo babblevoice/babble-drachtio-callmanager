@@ -2,6 +2,7 @@
 const expect = require( "chai" ).expect
 const call = require( "../../lib/call.js" )
 const srf = require( "../mock/srf.js" )
+const sipauth = require( "@babblevoice/babble-drachtio-auth" )
 
 /* These DO NOT form part of our interface */
 const clearcallmanager = require( "../../lib/callmanager.js" )._clear
@@ -423,9 +424,10 @@ describe( "xfer - REFER challenged for auth", function() {
    * @param { object } c - the call that challenged
    * @param { object } req
    * @param { string } [ password ] - the phone's, if not the right one
+   * @param { object } [ a ] - the auth whose challenge the phone answers, if
+   * not the call's own (a registration's, say)
    */
-  function addcredentials( c, req, password = secret ) {
-    const a = c._auth
+  function addcredentials( c, req, password = secret, a = c._auth ) {
     const uri = "sip:" + username + "@" + a._realm
     const nc = "00000001"
     const cnonce = "0a4f113b"
@@ -687,6 +689,40 @@ describe( "xfer - REFER challenged for auth", function() {
       expect( first.sent ).to.deep.equal( [ 407 ] )
       expect( third.sent ).to.deep.equal( [ 202 ] )
       expect( seen.authstarts ).to.equal( 1 )
+      expect( seen.authed ).to.equal( 1 )
+      expect( seen.failed ).to.equal( 0 )
+      expect( seen.referred ).to.equal( 1 )
+      expect( child.hangup_cause.reason ).to.equal( "BLIND_TRANSFER" )
+
+      await c.hangup()
+      child._onhangup( "wire" )
+    } )
+
+    /* SIP-328 */
+    it( "a REFER with credentials for a nonce the call didn't issue is challenged, stale=true, and the answer transfers", async function() {
+      const { c, child, seen } = await twolegs()
+
+      /* the phone answers a challenge from elsewhere: its REGISTER's, say */
+      const registration = sipauth.create( true )
+      registration._realm = "dummy.com"
+
+      const first = refer( "sip:alice@atlanta.example.com" )
+      const second = refer( "sip:alice@atlanta.example.com" )
+
+      addcredentials( child, first.req, secret, registration )
+      await child._dialog.callbacks.refer( first.req, first.res )
+
+      /* challenged afresh: the nonce is at fault, not the password */
+      expect( first.sent ).to.deep.equal( [ 407 ] )
+      expect( first.msgs[ 0 ].headers[ "Proxy-Authenticate" ] ).to.include( "stale=true" )
+      expect( seen.failed ).to.equal( 0 )
+      expect( seen.authstarts ).to.equal( 0 )
+      bothup( c, child, seen )
+
+      addcredentials( child, second.req )
+      await child._dialog.callbacks.refer( second.req, second.res )
+
+      expect( second.sent ).to.deep.equal( [ 202 ] )
       expect( seen.authed ).to.equal( 1 )
       expect( seen.failed ).to.equal( 0 )
       expect( seen.referred ).to.equal( 1 )
