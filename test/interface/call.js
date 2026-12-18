@@ -6,6 +6,7 @@ const srf = require( "../mock/srf.js" )
 const projectrtp = require( "@babblevoice/projectrtp" ).projectrtp
 const projectrtpmessage = require( "@babblevoice/projectrtp/lib/message.js" )
 const net = require( "net" )
+const sipauth = require( "@babblevoice/babble-drachtio-auth" )
 
 /* These DO NOT form part of our interface */
 const clearcallmanager = require( "../../lib/callmanager.js" )._clear
@@ -1190,23 +1191,45 @@ describe( "call object", function() {
     expect( c.state.authed ).to.equal( false )
   } )
 
+  /*
+    Credentials as a phone sends them. Auth example from
+    https://datatracker.ietf.org/doc/html/draft-smith-sipping-auth-examples-01 3.3
+  */
+  const nonce = "dcd98b7102dd2f0e8b11d0f600bfb0c093"
+  const opaque = "5ccc069c403ebaf9f0171e9517f40e41"
+  const goodresponse = "89eb0059246c02b2f6ee02c7961d5ea3"
+
+  function credentials( response, n = nonce, o = opaque, nc = "00000001" ) {
+    return `Digest realm="biloxi.com", algorithm=MD5, qop="auth", nonce="${n}", opaque="${o}", ` +
+      `username="bob", nc=${nc}, cnonce="0a4f113b", uri="sip:bob@biloxi.com", response="${response}"`
+  }
+
+  /**
+   * The nonce and opaque of a challenge we sent.
+   * @param { object } msg - as sent with the 407
+   * @returns { { n: string, o: string, stale: boolean } }
+   */
+  function challenge( msg ) {
+    const header = msg.headers[ "Proxy-Authenticate" ]
+    return {
+      n: /nonce="([^"]+)"/.exec( header )[ 1 ],
+      o: /opaque="([^"]+)"/.exec( header )[ 1 ],
+      stale: /stale=true/.test( header )
+    }
+  }
+
+  /* a nonce and opaque nobody here gave: the challenge from the phone's last call, say */
+  const oldnonce = "0123456789abcdef0123456789abcdef"
+  const oldopaque = "fedcba9876543210fedcba9876543210"
+
   describe( "uas.newuac - credentials on the first INVITE", function() {
 
     /*
       A phone that already has a nonce (from the registrar) puts its answer in
       the first INVITE. auth() must resolve only if it passes: callers (e.g.
       babble-sip's shared numbers) carry on as if the call is authed once it
-      returns. Auth example from
-      https://datatracker.ietf.org/doc/html/draft-smith-sipping-auth-examples-01 3.3
+      returns.
     */
-    const nonce = "dcd98b7102dd2f0e8b11d0f600bfb0c093"
-    const opaque = "5ccc069c403ebaf9f0171e9517f40e41"
-    const goodresponse = "89eb0059246c02b2f6ee02c7961d5ea3"
-
-    function credentials( response, n = nonce, o = opaque, nc = "00000001" ) {
-      return `Digest realm="biloxi.com", algorithm=MD5, qop="auth", nonce="${n}", opaque="${o}", ` +
-        `username="bob", nc=${nc}, cnonce="0a4f113b", uri="sip:bob@biloxi.com", response="${response}"`
-    }
 
     /**
      * Start an inbound call carrying these credentials and run call.auth() on it.
@@ -1423,6 +1446,228 @@ describe( "call object", function() {
       unwatchunhandled()
 
       expect( unhandled ).to.deep.equal( [] )
+    } )
+
+    it( "credentials for a nonce the registrar gave are checked at once with its auth", async function() {
+      const regauth = sipauth.create()
+      regauth._realm = "biloxi.com"
+      regauth._nonce = nonce
+      regauth._opaque = opaque
+      const registrar = { getauth: () => regauth }
+
+      const { c, error, sent } = await upfront( credentials( goodresponse ), ( call ) => {
+        /* the call's own auth has never challenged anyone */
+        call._auth._nonce = oldnonce
+        call._auth._opaque = oldopaque
+      }, undefined, { registrar } )
+
+      expect( error ).to.be.undefined
+      expect( sent ).to.not.include( 407 )
+      expect( c._auth ).to.equal( regauth )
+      expect( c.state.authed ).to.be.true
+
+      await c.hangup()
+    } )
+
+    describe( "for a nonce nobody here gave (SIP-321)", function() {
+
+      /*
+        A phone may sign its first INVITE with a challenge we no longer know:
+        the one from its last call (each call has its own), or one from before
+        we restarted. That is not a wrong password: challenge it with a new
+        nonce, and keep 403 for a wrong answer to that.
+      */
+      let asked
+      const registrar = { getauth: () => { asked++; return undefined } }
+      beforeEach( () => asked = 0 )
+
+      /**
+       * Answer our new challenge, as the phone would, once it has been sent.
+       * @param { string } [ password ]
+       */
+      function answer( password = "zanzibar" ) {
+        return ( call, srfscenario, codes ) => {
+          call._res.onsend( ( code, msg ) => {
+            codes.push( code )
+            if( 407 !== code ) return
+
+            const { n, o, stale } = challenge( msg )
+            expect( n ).to.not.equal( nonce )
+            expect( o ).to.not.equal( opaque )
+            /* the old answer is not checked, so the challenge does not say it was right */
+            expect( stale ).to.be.false
+
+            setTimeout( () => {
+              const response = call._auth.calcauthhash( "bob", password, "biloxi.com", "sip:bob@biloxi.com", "INVITE", "0a4f113b", "00000001" )
+              srfscenario.req.set( "Proxy-Authorization", credentials( response, n, o ) )
+              call._onauth( srfscenario.req, srfscenario.res )
+            }, 50 )
+          } )
+        }
+      }
+
+      it( "are challenged with a new nonce, and auth() resolves once the answer passes", async function() {
+        const { c, error, sent, failedevent } = await upfront( credentials( goodresponse, oldnonce, oldopaque ),
+          answer(), undefined, { registrar } )
+
+        expect( asked ).to.equal( 1 )
+        expect( error ).to.be.undefined
+        expect( sent ).to.deep.equal( [ 407 ] )
+        expect( failedevent() ).to.be.false
+        expect( c.state.authed ).to.be.true
+        expect( ( await c.entity ).uri ).to.equal( "bob@biloxi.com" )
+
+        await c.hangup()
+      } )
+
+      it( "are challenged with a new nonce when there is no registrar", async function() {
+        const { c, error, sent } = await upfront( credentials( goodresponse, oldnonce, oldopaque ), answer() )
+
+        expect( error ).to.be.undefined
+        expect( sent ).to.deep.equal( [ 407 ] )
+        expect( c.state.authed ).to.be.true
+
+        await c.hangup()
+      } )
+
+      it( "are challenged whatever their answer, which is not checked", async function() {
+        const { c, error, sent } = await upfront( credentials( "00000000000000000000000000000000", oldnonce, oldopaque ),
+          answer(), undefined, { registrar } )
+
+        expect( error ).to.be.undefined
+        expect( sent ).to.deep.equal( [ 407 ] )
+        expect( c.state.authed ).to.be.true
+
+        await c.hangup()
+      } )
+
+      it( "a wrong answer to the new nonce still gets 403", async function() {
+        const unhandled = watchunhandled()
+
+        const { c, error, sent, failedevent } = await upfront( credentials( goodresponse, oldnonce, oldopaque ),
+          answer( "notzanzibar" ), undefined, { registrar } )
+
+        expect( error ).to.be.an( "error" )
+        expect( error.code ).to.equal( 403 )
+        expect( error.message ).to.equal( "Bad Auth" )
+        expect( sent[ 0 ] ).to.equal( 407 )
+        expect( failedevent() ).to.be.true
+
+        await c.waitforhangup()
+        await new Promise( ( resolve ) => setImmediate( resolve ) )
+        unwatchunhandled()
+
+        expect( c.hangup_cause.reason ).to.equal( "FORBIDDEN" )
+        expect( c.state.authed ).to.be.false
+        expect( c._timers.auth ).to.be.undefined
+        expect( unhandled ).to.deep.equal( [] )
+      } )
+    } )
+  } )
+
+  describe( "uas.newuac - later credentials for a nonce nobody here gave (SIP-321)", function() {
+
+    const options = {
+      "userlookup": async ( username, realm ) => ( { "secret": "zanzibar", username, realm } )
+    }
+
+    /**
+     * An inbound call from bob@biloxi.com
+     * @param { object } srfscenario
+     * @returns { Promise< object > }
+     */
+    function inbound( srfscenario ) {
+      return new Promise( ( resolve ) => {
+        srfscenario.oncall( async ( c ) => {
+          c._req.msg.uri = "sip:bob@biloxi.com"
+          c._req.setparsedheader( "from", { "params": { "tag": "767sf76wew" }, "uri": "sip:bob@biloxi.com", "host": "biloxi.com" } )
+          resolve( c )
+        } )
+        srfscenario.inbound()
+      } )
+    }
+
+    it( "an answer to our challenge for another nonce is challenged again with a new one", async function() {
+      const srfscenario = new srf.srfscenario( options )
+      const c = await inbound( srfscenario )
+
+      const challenges = []
+      c._res.onsend( ( code, msg ) => {
+        if( 407 !== code ) return
+        const { n, o } = challenge( msg )
+        challenges.push( n )
+
+        /* first with the challenge from another call, then with ours */
+        let proxyauth = credentials( goodresponse, oldnonce, oldopaque )
+        if( 2 === challenges.length ) {
+          const response = c._auth.calcauthhash( "bob", "zanzibar", "biloxi.com", "sip:bob@biloxi.com", "INVITE", "0a4f113b", "00000001" )
+          proxyauth = credentials( response, n, o )
+        }
+
+        srfscenario.req.set( "Proxy-Authorization", proxyauth )
+        c._onauth( srfscenario.req, srfscenario.res )
+      } )
+
+      await c.auth()
+
+      expect( challenges ).to.have.lengthOf( 2 )
+      expect( challenges[ 1 ] ).to.not.equal( challenges[ 0 ] )
+      expect( c.state.authed ).to.be.true
+
+      await c.hangup()
+    } )
+
+    it( "a REFER signed with a nonce nobody here gave is challenged, and the call stays up", async function() {
+      const srfscenario = new srf.srfscenario( options )
+      const c = await inbound( srfscenario )
+
+      /* authed by the INVITE, then answered */
+      c._req.set( "Proxy-Authorization", credentials( goodresponse ) )
+      c._auth._realm = "biloxi.com"
+      c._auth._nonce = nonce
+      c._auth._opaque = opaque
+      await c.auth()
+      await c.answer()
+
+      /**
+       * Send a REFER on the call's dialog, as the phone would.
+       * @param { string } proxyauth
+       * @returns { Promise< Array< { code: number, msg: any } > > } what we sent back
+       */
+      async function refer( proxyauth ) {
+        const req = new srf.req( new srf.options() )
+        req.msg.method = "REFER"
+        req.msg.uri = "sip:bob@biloxi.com"
+        req.setparsedheader( "from", { "params": { "tag": "767sf76wew" }, "uri": "sip:bob@biloxi.com", "host": "biloxi.com" } )
+        req.setparsedheader( "refer-to", { "uri": "sip:alice@atlanta.example.com" } )
+        req.set( "Proxy-Authorization", proxyauth )
+
+        const res = new srf.res()
+        const sent = []
+        res.onsend( ( code, msg ) => sent.push( { code, msg } ) )
+
+        await c._dialog.callbacks.refer( req, res )
+        return sent
+      }
+
+      /* signed with the challenge from another call */
+      const first = await refer( credentials( goodresponse, oldnonce, oldopaque ) )
+
+      expect( first.map( ( s ) => s.code ) ).to.deep.equal( [ 407 ] )
+      expect( c.state.destroyed ).to.be.false
+
+      /* the phone answers with a new REFER */
+      const { n, o } = challenge( first[ 0 ].msg )
+      const response = c._auth.calcauthhash( "bob", "zanzibar", "biloxi.com", "sip:bob@biloxi.com", "REFER", "0a4f113b", "00000001" )
+      const second = await refer( credentials( response, n, o ) )
+
+      /* auth passed: this call has no other leg to transfer */
+      expect( second.map( ( s ) => s.code ) ).to.deep.equal( [ 400 ] )
+      expect( second[ 0 ].msg ).to.equal( "We have no-one to refer" )
+      expect( c.state.authed ).to.be.true
+      expect( c.state.destroyed ).to.be.false
+
+      await c.hangup()
     } )
   } )
 
