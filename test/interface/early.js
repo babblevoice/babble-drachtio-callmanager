@@ -650,6 +650,8 @@ These run on the in-process projectrtp (root hooks in test/interface/call.js).
 const hangupcodes = callmanager.hangupcodes
 const projectrtp = callmanager.projectrtp
 const callstore = require( "../../lib/store.js" )
+/* call.newuac: a call dialled on its own, with no parent */
+const callmodule = require( "../../lib/call.js" )
 
 /**
  * @param { number } ms
@@ -735,6 +737,30 @@ async function inbound( srfscenario ) {
   const sent = []
   srfscenario.res.onsend( ( code ) => sent.push( code ) )
   return { caller, sent }
+}
+
+/**
+ * Hold back the first channel opened through owner[ name ] once it has
+ * opened, until release(): the call it is for can then hang up while it is
+ * "still opening". Later opens are not held.
+ * @param { object } owner - projectrtp, or a channel (chan.openchannel)
+ * @param { string } name - the open function's name on owner
+ * @returns { { opening: Promise, release: function } } opening resolves as the channel is held
+ */
+function holdopen( owner, name ) {
+  let release
+  const gate = new Promise( ( resolve ) => release = resolve )
+  let held
+  const opening = new Promise( ( resolve ) => held = resolve )
+
+  const open = owner[ name ]
+  owner[ name ] = async function( ...args ) {
+    const chan = await open.apply( this, args )
+    held()
+    await gate
+    return chan
+  }
+  return { opening, release }
 }
 
 describe( "call early - a 183 as a call hangs up", function() {
@@ -999,23 +1025,12 @@ describe( "newuac - a leg hung up while its channel opens", function() {
       const { caller } = await inbound( srfscenario )
 
       /* hold the leg's channel back until the caller (and so the leg) has gone */
-      let release
-      const gate = new Promise( ( resolve ) => release = resolve )
-      let reached
-      const waiting = new Promise( ( resolve ) => reached = resolve )
-
-      const tracked = projectrtp.openchannel
-      projectrtp.openchannel = async function( ...args ) {
-        const chan = await tracked.apply( this, args )
-        reached()
-        await gate
-        return chan
-      }
+      const { opening, release } = holdopen( projectrtp, "openchannel" )
 
       let failed = false
       const newuacdone = caller.newuac( { "contact": "callto" }, { "fail": () => failed = true } )
 
-      await waiting
+      await opening
       caller._oncanceled()
       await caller.waitforhangup()
       release()
@@ -1030,6 +1045,218 @@ describe( "newuac - a leg hung up while its channel opens", function() {
       expect( srfscenario.options.srf._createuaccount ).to.equal( 0 )
 
       expect( opened ).to.have.lengthOf( 1 )
+      expect( opened.filter( ( c ) => !c.closed ) ).to.have.lengthOf( 0 )
+      expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
+    } )
+  } )
+} )
+
+describe( "late negotiation - a leg hung up while its channel opens", function() {
+
+  afterEach( function() {
+    clearcallmanager()
+  } )
+
+  beforeEach( function() {
+    clearcallmanager()
+  } )
+
+  it( "the caller cancels as the far end answers: the leg's channel is closed, the 200 is ACKed and the dialog ended, and the caller is not answered", async function() {
+
+    /*
+    Phone                 BV                   Gateway
+    |---------INVITE------>|                      |
+    |                      |---------INVITE------>| (no SDP)
+    |                      |<--------200 (offer)--|
+    |                      |  (channel opening)   |
+    |---------CANCEL------>|                      |
+    |<--------487----------|                      |
+    |                      |---------ACK (answer)>|
+    |                      |---------BYE--------->|
+    */
+
+    await watched( async ( { opened, unhandled } ) => {
+      const srfscenario = new srf.srfscenario()
+      const { caller, sent } = await inbound( srfscenario )
+
+      /* what drachtio resolves a noAck INVITE with: the far end's offer in
+         its 200, and an ack() that sends our answer and only then gives us
+         the dialog - before it there is no dialog, and nothing to destroy */
+      const offer = progress().msg.body
+      const dialog = new srf.dialog()
+      let ended = false
+      const destroy = dialog.destroy.bind( dialog )
+      dialog.destroy = ( ...a ) => {
+        ended = true
+        return destroy( ...a )
+      }
+      const acks = []
+      srfscenario.oncreateUAC( async () => ( {
+        "sdp": offer,
+        "res": { "msg": { "body": offer }, "get": () => undefined, "getParsedHeader": () => undefined },
+        "ack": async ( sdp ) => {
+          acks.push( sdp )
+          return dialog
+        }
+      } ) )
+
+      /* a late leg opens its channel once the 200 is in: hold it back until
+         the caller (and so the leg) has gone */
+      const { opening, release } = holdopen( projectrtp, "openchannel" )
+
+      const newuacdone = caller.newuac( { "contact": "callto", "late": true } )
+
+      await opening
+      caller._oncanceled()
+      await caller.waitforhangup()
+      release()
+
+      const leg = await newuacdone
+      await sleep( 50 )
+
+      expect( unhandled ).to.have.lengthOf( 0 )
+      expect( sent ).to.not.include( 200 )
+
+      /* the 200 still gets its ACK, with an answer, and then a BYE */
+      expect( acks ).to.have.lengthOf( 1 )
+      expect( acks[ 0 ] ).to.include( "m=audio" )
+      expect( ended ).to.be.true
+
+      expect( leg.established ).to.be.false
+      expect( leg.state.cleaned ).to.be.true
+      expect( leg.channels.audio ).to.be.undefined
+      expect( opened ).to.have.lengthOf( 1 )
+      expect( opened.filter( ( c ) => !c.closed ) ).to.have.lengthOf( 0 )
+      expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
+    } )
+  } )
+} )
+
+describe( "mix across media nodes - a call hung up while its channel moves", function() {
+
+  afterEach( function() {
+    clearcallmanager()
+  } )
+
+  beforeEach( function() {
+    clearcallmanager()
+  } )
+
+  /**
+   * A caller answered on "node-a", and a call dialled on its own on
+   * "node-b": a queue adopts one and mixes the two. A node is modelled as a
+   * remote channel has it, connection.instance (as callvideo.js does). mix()
+   * moves the other call's audio to node-a, opening it from the caller's
+   * channel, and that channel is held back until release().
+   *
+   * With remote, the other call's channel behaves as one on a remote node
+   * does: close() resolves with the close object, so _onhangup leaves the
+   * cleanup to the close event, and that event is held back too, until
+   * the test hands it over (closes).
+   * @param { boolean } [ remote ]
+   */
+  async function twonodes( remote = false ) {
+    const srfscenario = new srf.srfscenario()
+    const { caller } = await inbound( srfscenario )
+    await caller.answer()
+
+    const closes = []
+    const open = projectrtp.openchannel
+    if( remote ) {
+      projectrtp.openchannel = function( def, cb ) {
+        return open.call( this, def, ( e ) => {
+          if( "close" === e.action ) closes.push( () => cb( e ) )
+          else cb( e )
+        } )
+      }
+    }
+    let other
+    try {
+      other = await callmodule.newuac( { "contact": "callto" } )
+    } finally {
+      // eslint-disable-next-line require-atomic-updates
+      projectrtp.openchannel = open
+    }
+
+    const oldaudio = other.channels.audio
+    if( remote ) {
+      const closelocal = oldaudio.close
+      oldaudio.close = async ( ...a ) => {
+        await closelocal( ...a )
+        return { "action": "close" }
+      }
+    }
+
+    const nodea = { "instance": "node-a" }
+    caller.channels.audio.connection = nodea
+    oldaudio.connection = { "instance": "node-b" }
+
+    const { opening, release } = holdopen( caller.channels.audio, "openchannel" )
+
+    const reoffers = []
+    other._dialog.request = async ( opts ) => {
+      reoffers.push( opts.body )
+      return { "msg": { "status": 200, "body": opts.body } }
+    }
+
+    return { caller, other, oldaudio, opening, release, reoffers, closes }
+  }
+
+  it( "the other call hangs up while its channel moves: the new channel is closed, and the call is cleaned up when its old channel's close comes after", async function() {
+
+    await watched( async ( { opened, unhandled } ) => {
+      const { caller, other, opening, release, reoffers, closes } = await twonodes( true )
+
+      const mixing = caller.mix( other )
+      await opening
+      await other.hangup()
+      release()
+      await mixing
+
+      /* node-b's close event for the old channel arrives only now */
+      await sleep( 20 )
+      for( const close of closes.splice( 0 ) ) close()
+      await sleep( 50 )
+
+      expect( unhandled ).to.have.lengthOf( 0 )
+      expect( reoffers ).to.have.lengthOf( 0 )
+      expect( other.channels.count ).to.equal( 0 )
+      expect( other.state.cleaned ).to.be.true
+      expect( await callstore.stats() ).to.deep.include( { "storebycallid": 1, "storebyuuid": 1 } )
+
+      await caller.hangup()
+      await sleep( 20 )
+
+      /* the caller's, the other call's old one and the one opened for it on node-a */
+      expect( opened ).to.have.lengthOf( 3 )
+      expect( opened.filter( ( c ) => !c.closed ) ).to.have.lengthOf( 0 )
+      expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
+    } )
+  } )
+
+  it( "the caller hangs up while the other call's channel moves: the new channel is closed, and the other call keeps its own and is not reinvited", async function() {
+
+    await watched( async ( { opened, unhandled } ) => {
+      const { caller, other, oldaudio, opening, release, reoffers } = await twonodes()
+
+      const mixing = caller.mix( other )
+      await opening
+      await caller.hangup()
+      release()
+      await mixing
+      await sleep( 50 )
+
+      expect( unhandled ).to.have.lengthOf( 0 )
+      expect( reoffers ).to.have.lengthOf( 0 )
+      expect( other.destroyed ).to.be.false
+      expect( other.channels.audio ).to.equal( oldaudio )
+      expect( other.channels.count ).to.equal( 1 )
+      expect( opened.filter( ( c ) => !c.closed ) ).to.have.lengthOf( 1 )
+
+      await other.hangup()
+      await sleep( 20 )
+
+      expect( opened ).to.have.lengthOf( 3 )
       expect( opened.filter( ( c ) => !c.closed ) ).to.have.lengthOf( 0 )
       expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
     } )
