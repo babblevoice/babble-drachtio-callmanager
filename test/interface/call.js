@@ -1587,4 +1587,62 @@ describe( "call object", function() {
     c._onhangup( "wire" )
 
   } )
+
+  /*
+  SIP-335. A leg's far end can hang up while the leg is being bridged, once
+  the leg listens for its BYE. With hangupparentonhangup, as babble-sip sets
+  it, the leg's hangup from the wire waits on its parent's, and the leg is not
+  destroyed until that is done. It is going all the same, so newuac reports it
+  failed, not answered.
+  */
+  it( "a leg whose far end hangs up while it is bridged is reported failed, not answered, while its hangup waits on its parent's", async function() {
+
+    const srfscenario = new srf.srfscenario()
+
+    const c = await new Promise( ( resolve ) => {
+      srfscenario.oncall( async ( call ) => { resolve( call ) } )
+      srfscenario.inbound()
+    } )
+    await c.answer()
+
+    /* hold the parent's BYE: destroy() resolves once it is answered, as srf's does */
+    let answerbye
+    const byeanswered = new Promise( ( resolve ) => { answerbye = resolve } )
+    const destroy = c._dialog.destroy.bind( c._dialog )
+    c._dialog.destroy = async ( ...args ) => {
+      await byeanswered
+      return destroy( ...args )
+    }
+
+    /* the far end's BYE, once the leg listens for it: preconnect runs in
+       #answerparent, after _onearlybridge has added the leg's events */
+    let leg
+    c.preconnect( ( l ) => {
+      leg = l
+      leg._dialog.callbacks.destroy()
+    } )
+
+    const seen = { "confirm": 0, "fail": 0, "answered": 0 }
+    srfscenario.options.em.on( "call.answered", ( a ) => { if( a === leg ) seen.answered++ } )
+
+    const newcall = await c.newuac( { "contact": "1000@dummy", "hangupparentonhangup": true }, {
+      "confirm": () => { seen.confirm++ },
+      "fail": () => { seen.fail++ }
+    } )
+
+    expect( newcall ).to.equal( leg )
+    expect( seen.confirm ).to.equal( 0 )
+    expect( seen.answered ).to.equal( 0 )
+    expect( seen.fail ).to.equal( 1 )
+
+    /* its hangup from the wire waits on its parent's BYE */
+    expect( leg._state._onhangup ).to.be.true
+    expect( leg.destroyed ).to.be.false
+    expect( leg.destroyedcancelledorhungup ).to.be.true
+
+    answerbye()
+    await leg.waitforhangup()
+    expect( leg.destroyed ).to.be.true
+    expect( c.destroyed ).to.be.true
+  } )
 } )
