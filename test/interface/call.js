@@ -2109,24 +2109,25 @@ describe( "call object", function() {
       await calls[ 0 ].hangup()
     } )
 
-    it( "a later INVITE whose credentials fail is answered 403 on its own transaction, and takes nothing from the call", async function() {
+    it( "a later INVITE whose credentials fail is answered 403 on its own transaction, and the call ends as FORBIDDEN, as for the first INVITE's", async function() {
       const { calls, results, authstarts, invite, waitfor, final, answering } = phone()
+      const failed = []
 
       invite( 1 )
       const first = await final( 1 )
+      calls[ 0 ]._em.on( "call.authed.failed", () => failed.push( 1 ) )
 
       invite( 2, answering( first, "notzanzibar" ) )
       expect( ( await final( 2 ) ).code ).to.equal( 403 )
-      expect( calls[ 0 ].destroyedcancelledorhungup ).to.not.be.ok
+      await waitfor( () => 1 === results.length )
+
+      expect( calls[ 0 ].destroyedcancelledorhungup ).to.be.true
+      expect( calls[ 0 ].hangup_cause.reason ).to.equal( "FORBIDDEN" )
+      expect( results ).to.deep.equal( [ 403 ] )
+      expect( failed ).to.have.lengthOf( 1 )
       expect( calls[ 0 ]._entity ).to.be.undefined
       /* no user is given to a call for credentials that failed */
       expect( authstarts ).to.have.lengthOf( 0 )
-
-      invite( 3, answering( first ) )
-      await waitfor( () => 1 === results.length )
-      expect( results ).to.deep.equal( [ "authed" ] )
-
-      await calls[ 0 ].hangup()
     } )
 
     it( "a CANCEL for a later INVITE that has not passed leaves the call up", async function() {
