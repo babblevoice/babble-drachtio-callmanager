@@ -1769,6 +1769,243 @@ describe( "call object", function() {
     } )
   } )
 
+  /*
+    SIP-345. callmanager's _oninvite hands a call an INVITE with its Call-ID
+    and From tag (and no To tag) while it is unanswered: the phone answering
+    our challenge, on a new transaction - or anybody else who knows them.
+    _onauth made it the call's INVITE at once, before looking at it, and
+    attached its CANCEL to the call. One with no credentials got no response,
+    and our 200 went out on it rather than on the phone's; one signed for a
+    nonce nobody here gave, from a From with no realm, ended the call. A
+    later INVITE is now the call's only once its credentials pass; until then
+    it is answered on its own transaction, and the call is left as it was.
+  */
+  describe( "uas.newuac - a later INVITE on a call's Call-ID and From tag (SIP-345)", function() {
+
+    const regnonce = "aaaa0000aaaa0000aaaa0000aaaa0000"
+    const regopaque = "bbbb0000bbbb0000bbbb0000bbbb0000"
+
+    /**
+     * A callmanager whose calls run auth(), and INVITEs on one Call-ID sent
+     * through it as drachtio would.
+     * @param { object } [ options ] - more callmanager options
+     */
+    function phone( options = {} ) {
+      const srfscenario = new srf.srfscenario( {
+        "userlookup": async ( username, realm ) => ( { "secret": "zanzibar", username, realm } ),
+        ...options
+      } )
+      const cm = callmanager.callmanager( srfscenario.options )
+
+      const calls = []
+      const results = []
+      const authstarts = []
+      cm.on( "call.in", async ( c ) => {
+        calls.push( c )
+        try {
+          await c.auth()
+          results.push( "authed" )
+        } catch( e ) {
+          results.push( e.code )
+        }
+      } )
+      srfscenario.options.em.on( "call.auth.start", ( a ) => authstarts.push( a ) )
+
+      /* the INVITE each 200 goes out on */
+      const answeredon = []
+      srfscenario.oncreateUAS( ( req ) => {
+        answeredon.push( req.get( "cseq" ) )
+        return new srf.dialog( req )
+      } )
+
+      const sent = []
+      const reqs = {}
+
+      /**
+       * Send an INVITE on our Call-ID through the callmanager.
+       * @param { number } cseq
+       * @param { string } [ proxyauth ]
+       * @param { string } [ from ] - the From uri, if not bob@biloxi.com's
+       */
+      function invite( cseq, proxyauth, from = "sip:bob@biloxi.com" ) {
+        const req = new srf.req( new srf.options() )
+        req.msg.uri = "sip:bob@biloxi.com"
+        req.set( "cseq", cseq + " INVITE" )
+        req.setparsedheader( "call-id", "later-invite" )
+        req.setparsedheader( "from", { "params": { "tag": "767sf76wew" }, "uri": from } )
+        if( proxyauth ) req.set( "Proxy-Authorization", proxyauth )
+
+        const res = new srf.res()
+        res.onsend( ( code, msg ) => sent.push( { cseq, code, msg } ) )
+        reqs[ cseq ] = req
+        return srfscenario.options.srf.oninvite( req, res, () => {} )
+      }
+
+      /**
+       * @param { function } done
+       */
+      async function waitfor( done ) {
+        for( let i = 0; 100 > i && !done(); i++ ) await new Promise( ( resolve ) => setTimeout( resolve, 5 ) )
+      }
+
+      /**
+       * The final response to this CSeq, if one comes.
+       * @param { number } cseq
+       */
+      async function final( cseq ) {
+        await waitfor( () => sent.some( ( s ) => s.cseq === cseq && 200 <= s.code ) )
+        return sent.find( ( s ) => s.cseq === cseq && 200 <= s.code ) || { "code": "none" }
+      }
+
+      /**
+       * Credentials answering this challenge, as the phone works them out.
+       * @param { object } challenged - the final response that challenged
+       * @param { string } [ password ]
+       */
+      function answering( challenged, password = "zanzibar" ) {
+        const { n, o } = challenge( challenged.msg )
+        const a = sipauth.create()
+        a._nonce = n
+        const response = a.calcauthhash( "bob", password, "biloxi.com", "sip:bob@biloxi.com", "INVITE", "0a4f113b", "00000001" )
+        return credentials( response, n, o )
+      }
+
+      return { srfscenario, calls, results, authstarts, answeredon, sent, reqs, invite, waitfor, final, answering }
+    }
+
+    it( "a later INVITE with no credentials is challenged on its own transaction, and the call is answered on the INVITE that passes", async function() {
+      const { calls, results, answeredon, reqs, invite, waitfor, final, answering } = phone()
+
+      invite( 1 )
+      expect( ( await final( 1 ) ).code ).to.equal( 407 )
+
+      invite( 2 )
+      const second = await final( 2 )
+      expect( second.code ).to.equal( 407 )
+      expect( calls ).to.have.lengthOf( 1 )
+      expect( calls[ 0 ]._req ).to.equal( reqs[ 1 ] )
+
+      invite( 3, answering( second ) )
+      await waitfor( () => 1 === results.length )
+      expect( results ).to.deep.equal( [ "authed" ] )
+
+      await calls[ 0 ].answer()
+      expect( answeredon ).to.deep.equal( [ "3 INVITE" ] )
+
+      await calls[ 0 ].hangup()
+    } )
+
+    it( "a later INVITE on a call that is authed already is answered 403, and our 200 goes out on the INVITE that passed", async function() {
+      const { calls, results, answeredon, invite, waitfor, final, answering } = phone()
+
+      invite( 1 )
+      const first = await final( 1 )
+      invite( 2, answering( first ) )
+      await waitfor( () => 1 === results.length )
+      expect( results ).to.deep.equal( [ "authed" ] )
+
+      invite( 3 )
+      expect( ( await final( 3 ) ).code ).to.equal( 403 )
+
+      await calls[ 0 ].answer()
+      expect( answeredon ).to.deep.equal( [ "2 INVITE" ] )
+      expect( calls[ 0 ].established ).to.be.true
+
+      await calls[ 0 ].hangup()
+    } )
+
+    it( "an INVITE that comes while the first one's credentials are looked up is challenged on its own transaction, and our 200 goes out on the first", async function() {
+      const regauth = sipauth.create()
+      regauth._realm = "biloxi.com"
+      regauth._nonce = nonce
+      regauth._opaque = opaque
+
+      let lookedup
+      const lookingup = new Promise( ( resolve ) => { lookedup = resolve } )
+      let release
+      const released = new Promise( ( resolve ) => { release = resolve } )
+
+      const { calls, results, answeredon, invite, waitfor, final } = phone( {
+        "registrar": { getauth: () => regauth },
+        "userlookup": async ( username, realm ) => {
+          lookedup()
+          await released
+          return { "secret": "zanzibar", username, realm }
+        }
+      } )
+
+      /* the phone signs its first INVITE with its registration's nonce */
+      invite( 1, credentials( goodresponse ) )
+      await lookingup
+
+      invite( 2 )
+      expect( ( await final( 2 ) ).code ).to.equal( 407 )
+
+      release()
+      await waitfor( () => 1 === results.length )
+      expect( results ).to.deep.equal( [ "authed" ] )
+
+      await calls[ 0 ].answer()
+      expect( answeredon ).to.deep.equal( [ "1 INVITE" ] )
+
+      await calls[ 0 ].hangup()
+    } )
+
+    it( "a later INVITE signed for a nonce nobody here gave, from a From with no realm, is answered 403 on its own transaction, and the call stays up", async function() {
+      const { calls, results, invite, waitfor, final, answering } = phone()
+
+      invite( 1 )
+      const first = await final( 1 )
+
+      invite( 2, credentials( goodresponse, oldnonce, oldopaque ), "sip:bob@10.0.0.5" )
+      expect( ( await final( 2 ) ).code ).to.equal( 403 )
+      expect( calls[ 0 ].destroyedcancelledorhungup ).to.not.be.ok
+      expect( results ).to.deep.equal( [] )
+
+      /* the phone's answer to our challenge still passes */
+      invite( 3, answering( first ) )
+      await waitfor( () => 1 === results.length )
+      expect( results ).to.deep.equal( [ "authed" ] )
+
+      await calls[ 0 ].hangup()
+    } )
+
+    it( "a later INVITE whose credentials fail is answered 403 on its own transaction, and takes nothing from the call", async function() {
+      const { calls, results, authstarts, invite, waitfor, final, answering } = phone()
+
+      invite( 1 )
+      const first = await final( 1 )
+
+      invite( 2, answering( first, "notzanzibar" ) )
+      expect( ( await final( 2 ) ).code ).to.equal( 403 )
+      expect( calls[ 0 ].destroyedcancelledorhungup ).to.not.be.ok
+      expect( calls[ 0 ]._entity ).to.be.undefined
+      /* no user is given to a call for credentials that failed */
+      expect( authstarts ).to.have.lengthOf( 0 )
+
+      invite( 3, answering( first ) )
+      await waitfor( () => 1 === results.length )
+      expect( results ).to.deep.equal( [ "authed" ] )
+
+      await calls[ 0 ].hangup()
+    } )
+
+    it( "a CANCEL for a later INVITE that has not passed leaves the call up", async function() {
+      const { calls, reqs, invite, final } = phone()
+
+      invite( 1 )
+      await final( 1 )
+
+      invite( 2 )
+      await final( 2 )
+      reqs[ 2 ].callbacks.cancel()
+
+      expect( calls[ 0 ].destroyedcancelledorhungup ).to.not.be.ok
+
+      await calls[ 0 ].hangup()
+    } )
+  } )
+
   it( "uas.newuac - a From with no realm ends the call at once (SIP-305)", async function() {
 
     const options = {
