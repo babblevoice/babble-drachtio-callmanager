@@ -1049,6 +1049,42 @@ describe( "newuac - a leg hung up while its channel opens", function() {
       expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
     } )
   } )
+
+  it( "the caller cancels before the far end answers, and its 200 comes all the same: the dialog is ended, and newuac does not wait for the far end to answer our BYE", async function() {
+
+    await watched( async ( { opened, unhandled } ) => {
+      const srfscenario = new srf.srfscenario()
+      const { caller } = await inbound( srfscenario )
+
+      let ended = false
+      srfscenario.oncreateUAC( async () => {
+        caller._oncanceled()
+        await caller.waitforhangup()
+
+        const dialog = new srf.dialog()
+        /* srf resolves destroy() once our BYE is answered: never, here */
+        dialog.destroy = () => {
+          ended = true
+          return new Promise( () => {} )
+        }
+        return dialog
+      } )
+
+      let failed = false
+      const newuacdone = caller.newuac( { "contact": "callto" }, { "fail": () => failed = true } )
+      const leg = await Promise.race( [ newuacdone, sleep( 500 ) ] )
+
+      expect( leg ).to.be.an( "object" )
+      expect( unhandled ).to.have.lengthOf( 0 )
+      expect( ended ).to.be.true
+      expect( failed ).to.be.true
+      expect( leg.state.cleaned ).to.be.true
+
+      await sleep( 20 )
+      expect( opened.filter( ( c ) => !c.closed ) ).to.have.lengthOf( 0 )
+      expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
+    } )
+  } )
 } )
 
 describe( "late negotiation - a leg that ends before its ACK", function() {
@@ -1071,14 +1107,16 @@ describe( "late negotiation - a leg that ends before its ACK", function() {
    * @param { object } [ hooks ]
    * @param { function(): Promise } [ hooks.before ] - run as our INVITE goes, before the far end answers
    * @param { Promise } [ hooks.acked ] - each ack() gives us the dialog only once this resolves
+   * @param { Promise } [ hooks.byeanswered ] - the far end answers our BYE (destroy() resolves) only once this resolves
    * @returns { { acks: Array< string >, ended: boolean } } - our ACKs' bodies, and whether we sent the BYE
    */
-  function answerslate( srfscenario, offer, { before, acked } = {} ) {
+  function answerslate( srfscenario, offer, { before, acked, byeanswered } = {} ) {
     const far = { "acks": [], "ended": false }
     const dialog = new srf.dialog()
     const destroy = dialog.destroy.bind( dialog )
-    dialog.destroy = ( ...a ) => {
+    dialog.destroy = async ( ...a ) => {
       far.ended = true
+      if( byeanswered ) await byeanswered
       return destroy( ...a )
     }
 
@@ -1428,6 +1466,72 @@ describe( "late negotiation - a leg that ends before its ACK", function() {
           expect( opened.filter( ( c ) => !c.closed ) ).to.have.lengthOf( 0 )
           expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
         } )
+      } )
+    } )
+  }
+
+  /* the ways a late leg's 200 is declined, each with a BYE the far end never
+     answers: srf resolves destroy() only once it is answered, 32 s on if
+     never (Timer F) */
+  const byeunanswered = [ {
+    "how": "the far end's 200 offers no codec we can take",
+    "offer": declined[ 0 ].offer,
+    "when": "offered"
+  }, {
+    "how": "the caller cancels as the far end answers",
+    "offer": progress().msg.body,
+    "when": "opening"
+  }, {
+    "how": "the caller cancels before the far end answers, and its 200 comes all the same",
+    "offer": progress().msg.body,
+    "when": "before"
+  } ]
+
+  for( const { how, offer, when } of byeunanswered ) {
+    it( `${how}, and the far end never answers our BYE: neither newuac nor the hangup waits for it`, async function() {
+
+      await watched( async ( { opened, unhandled } ) => {
+        const srfscenario = new srf.srfscenario()
+        const { caller } = await inbound( srfscenario )
+
+        const cancel = async () => {
+          caller._oncanceled()
+          await caller.waitforhangup()
+        }
+        const far = answerslate( srfscenario, offer, {
+          "before": ( "before" === when )? cancel: undefined,
+          "byeanswered": new Promise( () => {} )
+        } )
+
+        let held
+        if( "opening" === when ) held = holdopen( projectrtp, "openchannel" )
+
+        let failed = false
+        const newuacdone = caller.newuac( { "contact": "callto", "late": true }, { "fail": () => failed = true } )
+
+        if( held ) {
+          await held.opening
+          const hungup = cancel()
+          const result = await Promise.race( [ hungup.then( () => "hung up" ), sleep( 500 ) ] )
+          expect( result ).to.equal( "hung up" )
+          held.release()
+        }
+
+        const leg = await Promise.race( [ newuacdone, sleep( 500 ) ] )
+        expect( leg ).to.be.an( "object" )
+        await sleep( 20 )
+
+        expect( unhandled ).to.have.lengthOf( 0 )
+        expect( far.acks ).to.have.lengthOf( 1 )
+        expect( declinesall( far.acks[ 0 ] ) ).to.be.true
+        expect( far.ended ).to.be.true
+        expect( failed ).to.be.true
+        expect( leg.state.cleaned ).to.be.true
+
+        if( "offered" === when ) await caller.hangup()
+        await sleep( 20 )
+        expect( opened.filter( ( c ) => !c.closed ) ).to.have.lengthOf( 0 )
+        expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
       } )
     } )
   }
