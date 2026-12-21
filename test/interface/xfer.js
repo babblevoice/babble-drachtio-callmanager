@@ -802,4 +802,193 @@ describe( "xfer - REFER challenged for auth", function() {
       await handled
     } )
   } )
+
+  /*
+  SIP-331. #authrefer awaits userlookup before it checks a REFER's
+  credentials, and the call can end, or begin to, in that time. A REFER on a
+  call that has ended or is hanging up is answered 487, and neither auths nor
+  transfers the call. It used to fire the auth events for an ended call and
+  answer nothing, and to run the transfer on a call still hanging up.
+  */
+  describe( "a REFER whose call ends while its credentials are checked", function() {
+
+    /**
+     * An answered inbound call with a second leg. The phone on the inbound
+     * leg sends the REFERs, and userlookup waits until the test releases it.
+     */
+    async function twolegsheldlookup() {
+      let lookedup
+      const lookingup = new Promise( ( resolve ) => { lookedup = resolve } )
+      let release
+      const released = new Promise( ( resolve ) => { release = resolve } )
+
+      const srfscenario = new srf.srfscenario( {
+        "userlookup": async ( u, realm ) => {
+          lookedup()
+          await released
+          return { "secret": secret, "username": u, "realm": realm }
+        }
+      } )
+
+      const c = await new Promise( ( resolve ) => {
+        srfscenario.oncall( async ( call ) => { resolve( call ) } )
+        srfscenario.inbound()
+      } )
+
+      await c.answer()
+      const child = await c.newuac( { "contact": "1000@dummy" } )
+
+      const seen = { "referred": 0, "authstarts": 0, "authed": 0, "failed": 0, "notifies": 0 }
+      const em = srfscenario.options.em
+      em.on( "call.referred", () => seen.referred++ )
+      em.on( "call.auth.start", ( a ) => { if( a.call === c ) seen.authstarts++ } )
+      em.on( "call.authed", ( a ) => { if( a === c ) seen.authed++ } )
+      em.on( "call.authed.failed", ( a ) => { if( a === c ) seen.failed++ } )
+      c._dialog.on( "request", ( o ) => { if( "NOTIFY" === o.method ) seen.notifies++ } )
+
+      return { c, child, seen, lookingup, release }
+    }
+
+    /**
+     * Hold a dialog's BYE: its destroy() resolves only once the BYE is
+     * answered, as srf's does.
+     * @param { object } dialog
+     * @returns { function } - answers the BYE
+     */
+    function holdbye( dialog ) {
+      let answer
+      const answered = new Promise( ( resolve ) => { answer = resolve } )
+      const destroy = dialog.destroy.bind( dialog )
+      dialog.destroy = async ( ...args ) => {
+        await answered
+        return destroy( ...args )
+      }
+      return answer
+    }
+
+    /**
+     * Send a REFER with credentials on c, and resolve once its user is being
+     * looked up.
+     * @param { object } c
+     * @param { Promise } lookingup
+     * @param { string } [ password ]
+     */
+    async function referduringlookup( c, lookingup, password = secret ) {
+      const r = refer( "sip:alice@atlanta.example.com" )
+      addcredentials( c, r.req, password )
+      r.done = c._dialog.callbacks.refer( r.req, r.res )
+      await lookingup
+      return r
+    }
+
+    /**
+     * Nothing has authed the REFER's leg or transferred the call.
+     * @param { object } c
+     * @param { object } child
+     * @param { object } seen
+     */
+    function noauthnoxfer( c, child, seen ) {
+      expect( seen.authstarts ).to.equal( 0 )
+      expect( seen.authed ).to.equal( 0 )
+      expect( seen.failed ).to.equal( 0 )
+      expect( c.state.authed ).to.be.false
+      expect( seen.referred ).to.equal( 0 )
+      expect( seen.notifies ).to.equal( 0 )
+      expect( child.state.refered ).to.be.false
+    }
+
+    it( "the call has hung up: the REFER is answered 487, and nothing is authed or transferred", async function() {
+      const { c, child, seen, lookingup, release } = await twolegsheldlookup()
+      const r = await referduringlookup( c, lookingup )
+
+      await c.hangup()
+      expect( c.destroyed ).to.be.true
+
+      release()
+      await r.done
+
+      expect( r.sent ).to.deep.equal( [ 487 ] )
+      noauthnoxfer( c, child, seen )
+
+      await child.hangup()
+    } )
+
+    it( "the call has hung up: a REFER with the wrong password is answered 487, not 403", async function() {
+      const { c, child, seen, lookingup, release } = await twolegsheldlookup()
+      const r = await referduringlookup( c, lookingup, "not" + secret )
+
+      await c.hangup()
+
+      release()
+      await r.done
+
+      expect( r.sent ).to.deep.equal( [ 487 ] )
+      noauthnoxfer( c, child, seen )
+
+      await child.hangup()
+    } )
+
+    it( "our BYE is not yet answered: the REFER is answered 487, and nothing is authed or transferred", async function() {
+      const { c, child, seen, lookingup, release } = await twolegsheldlookup()
+      const answerbye = holdbye( c._dialog )
+      const r = await referduringlookup( c, lookingup )
+
+      const hangingup = c.hangup()
+      expect( c._state._hangup ).to.be.true
+      expect( c.destroyed ).to.be.false
+
+      release()
+      await r.first
+      answerbye()
+      await hangingup
+      await r.done
+
+      expect( r.sent ).to.deep.equal( [ 487 ] )
+      noauthnoxfer( c, child, seen )
+
+      await child.hangup()
+    } )
+
+    it( "the phone's BYE, while its call hangs up the other leg: the REFER is answered 487, and nothing is authed or transferred", async function() {
+      const { c, child, seen, lookingup, release } = await twolegsheldlookup()
+      /* c is not destroyed until its other leg's BYE is answered */
+      const answerbye = holdbye( child._dialog )
+      const r = await referduringlookup( c, lookingup )
+
+      const hangingup = c._onhangup( "wire" )
+      expect( c._state._onhangup ).to.be.true
+      /* a hangup from the wire, which destroyedcancelledorhungup does not show */
+      expect( c.destroyedcancelledorhungup ).to.not.be.ok
+
+      release()
+      await r.first
+      answerbye()
+      await hangingup
+      await r.done
+
+      expect( r.sent ).to.deep.equal( [ 487 ] )
+      noauthnoxfer( c, child, seen )
+      expect( child.destroyed ).to.be.true
+    } )
+
+    it( "with no auth required, a REFER that comes in while our BYE is not yet answered is answered 487, and doesn't transfer", async function() {
+      const { c, child, seen } = await twolegsheldlookup()
+      c.referauthrequired = false
+      const answerbye = holdbye( c._dialog )
+
+      const hangingup = c.hangup()
+
+      const r = refer( "sip:alice@atlanta.example.com" )
+      const done = c._dialog.callbacks.refer( r.req, r.res )
+      await r.first
+      answerbye()
+      await hangingup
+      await done
+
+      expect( r.sent ).to.deep.equal( [ 487 ] )
+      noauthnoxfer( c, child, seen )
+
+      await child.hangup()
+    } )
+  } )
 } )
