@@ -1469,6 +1469,145 @@ describe( "call object", function() {
       await c.hangup()
     } )
 
+    describe( "for a nonce the registrar gave", function() {
+
+      /*
+        A first INVITE can answer only the registrar's challenge: the call's
+        own auth has challenged nobody yet. So its credentials are checked
+        with the registrar's auth, and these are the cases a first INVITE
+        meets in production.
+      */
+      let regauth, asked
+      const registrar = { getauth: () => { asked++; return regauth } }
+      beforeEach( () => {
+        asked = 0
+        regauth = sipauth.create()
+        regauth._realm = "biloxi.com"
+        regauth._nonce = nonce
+        regauth._opaque = opaque
+      } )
+
+      /**
+       * The call's own auth has never challenged anyone.
+       * @param { function } [ more ] - prepare more, as upfront's prepare
+       */
+      function owndiffers( more = () => {} ) {
+        return ( call, srfscenario, sent ) => {
+          call._auth._nonce = oldnonce
+          call._auth._opaque = oldopaque
+          more( call, srfscenario, sent )
+        }
+      }
+
+      it( "bad credentials reject auth() with 403 and end the call", async function() {
+        const unhandled = watchunhandled()
+
+        const { c, error, sent, failedevent, authedevent } = await upfront( credentials( "00000000000000000000000000000000" ),
+          owndiffers(), undefined, { registrar } )
+
+        expect( asked ).to.equal( 1 )
+        expect( error ).to.be.an( "error" )
+        expect( error.code ).to.equal( 403 )
+        expect( error.message ).to.equal( "Bad Auth" )
+        expect( failedevent() ).to.be.true
+        expect( authedevent() ).to.be.false
+        expect( sent ).to.not.include( 407 )
+
+        await c.waitforhangup()
+        await new Promise( ( resolve ) => setImmediate( resolve ) )
+        unwatchunhandled()
+
+        expect( c.hangup_cause.reason ).to.equal( "FORBIDDEN" )
+        expect( c.state.authed ).to.be.false
+        expect( c._entity ).to.be.undefined
+        expect( c._timers.auth ).to.be.undefined
+        expect( unhandled ).to.deep.equal( [] )
+      } )
+
+      it( "a stale nonce is challenged again by the registrar's auth, and auth() waits for the answer", async function() {
+        let answered = false
+
+        const { c, error, sent } = await upfront( credentials( goodresponse ), owndiffers( ( call, srfscenario, codes ) => {
+          /* the registrar's nonce has been used too often */
+          regauth._maxcnonces = -1
+
+          call._res.onsend( ( code, msg ) => {
+            codes.push( code )
+            if( 407 !== code ) return
+
+            const { n, o, stale } = challenge( msg )
+            expect( stale ).to.be.true
+            expect( n ).to.not.equal( nonce )
+            expect( n ).to.equal( regauth._nonce )
+
+            /* the phone answers the new challenge a little later */
+            setTimeout( () => {
+              regauth._maxcnonces = 50
+              const response = regauth.calcauthhash( "bob", "zanzibar", "biloxi.com", "sip:bob@biloxi.com", "INVITE", "0a4f113b", "00000001" )
+
+              answered = true
+              srfscenario.req.set( "Proxy-Authorization", credentials( response, n, o ) )
+              call._onauth( srfscenario.req, srfscenario.res )
+            }, 50 )
+          } )
+        } ), undefined, { registrar } )
+
+        /* not resolved on the 407 itself, only once the answer passed */
+        expect( answered ).to.be.true
+        expect( error ).to.be.undefined
+        expect( sent ).to.deep.equal( [ 407 ] )
+        expect( c._auth ).to.equal( regauth )
+        /* the answer is to the registrar's auth, which the call now has */
+        expect( asked ).to.equal( 1 )
+        expect( c.state.authed ).to.be.true
+        expect( ( await c.entity ).uri ).to.equal( "bob@biloxi.com" )
+
+        await c.hangup()
+      } )
+
+      it( "a userlookup that fails rejects auth() with its error, and nothing is left unhandled", async function() {
+        const unhandled = watchunhandled()
+
+        const { c, error, authedevent } = await upfront( credentials( goodresponse ), owndiffers(),
+          () => async () => { throw new Error( "lookup failed" ) }, { registrar } )
+
+        expect( asked ).to.equal( 1 )
+        expect( error ).to.be.an( "error" )
+        expect( error.message ).to.equal( "lookup failed" )
+
+        /* the caller hangs up, which settles what auth() left behind */
+        await c.hangup()
+        await new Promise( ( resolve ) => setImmediate( resolve ) )
+        unwatchunhandled()
+
+        expect( c.state.authed ).to.be.false
+        expect( authedevent() ).to.be.false
+        expect( c._timers.auth ).to.not.be.ok
+        expect( unhandled ).to.deep.equal( [] )
+      } )
+
+      it( "a call that ends during the user lookup is not authed", async function() {
+        const unhandled = watchunhandled()
+
+        const { c, error, authedevent } = await upfront( credentials( goodresponse ), owndiffers(),
+          ( ourcall ) => async ( username, realm ) => {
+            await ourcall().hangup()
+            return { "secret": "zanzibar", username, realm }
+          }, { registrar } )
+        await new Promise( ( resolve ) => setImmediate( resolve ) )
+        unwatchunhandled()
+
+        expect( asked ).to.equal( 1 )
+        expect( error ).to.be.an( "error" )
+        expect( error.code ).to.equal( 408 )
+        expect( c.state.destroyed ).to.be.true
+        expect( c.state.authed ).to.be.false
+        expect( c._entity ).to.be.undefined
+        expect( authedevent() ).to.be.false
+        expect( unhandled ).to.deep.equal( [] )
+      } )
+    } )
+
     describe( "for a nonce nobody here gave (SIP-321)", function() {
 
       /*
