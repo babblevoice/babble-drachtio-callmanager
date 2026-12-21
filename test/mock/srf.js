@@ -262,6 +262,9 @@ class res {
       "onsend": false
     }
 
+    /* as srf's: a final (2xx-6xx) response has been sent */
+    this.finalResponseSent = false
+
     this.msg = {
       "body": possiblesdp[ sdpid % possiblesdp.length ],
       method: "INVITE"
@@ -270,6 +273,7 @@ class res {
 
   /* returns undefined - https://drachtio.org/api#sip-request */
   send( sipcode, msg, o, cb ) {
+    if( 200 <= sipcode ) this.finalResponseSent = true
     if( this.callbacks.onsend ) {
       this.callbacks.onsend( sipcode, msg )
     }
@@ -386,8 +390,10 @@ class srf {
     this._createuaccount = 0
   }
 
-  use( method ) {
+  use( method, cb ) {
     expect( method ).to.equal( "invite" )
+    /* the callmanager's INVITE handler, for a test that sends INVITEs through it */
+    this.oninvite = cb
   }
 
   async createUAC( contact, options, callbacks ) {
