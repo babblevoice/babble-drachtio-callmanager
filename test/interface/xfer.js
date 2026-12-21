@@ -480,6 +480,8 @@ describe( "xfer - REFER challenged for auth", function() {
       srfscenario.oncall( async ( call ) => { resolve( call ) } )
       srfscenario.inbound()
     } )
+    /* the call the REFER replaces is of the user who signs it (SIP-344) */
+    b_1.entity = { "uri": username + "@dummy.com" }
 
     const a_1 = await b_1.newuac( { "contact": "1000@dummy" } )
 
@@ -1033,6 +1035,28 @@ describe( "xfer - REFER challenged for auth", function() {
   } )
 
   /**
+   * Sign req as user@realm, answering the challenge of auth a. The response is
+   * worked out with a's realm, as verifyauth checks it, whatever realm the
+   * credentials name: the realm they name only says whose password to look up.
+   * @param { object } a - the auth whose challenge is answered
+   * @param { object } req
+   * @param { string } user
+   * @param { string } realm
+   * @param { string } [ password ]
+   */
+  function signas( a, req, user, realm, password = secret ) {
+    const uri = "sip:" + user + "@" + a._realm
+    const nc = "00000001"
+    const cnonce = "0a4f113b"
+    const response = a.calcauthhash( user, password, a._realm, uri, req.msg.method, cnonce, nc )
+
+    req.set( a._responseheader,
+      `Digest username="${user}", realm="${realm}", nonce="${a._nonce}", ` +
+      `uri="${uri}", response="${response}", algorithm=MD5, opaque="${a._opaque}", ` +
+      `qop=auth, nc=${nc}, cnonce="${cnonce}"` )
+  }
+
+  /**
    * An answered inbound call with a second leg, the phone on which sends the
    * REFERs, with a count of user lookups and a record of anything that ends,
    * transfers or auths that leg.
@@ -1163,5 +1187,135 @@ describe( "xfer - REFER challenged for auth", function() {
       await c.hangup()
       child._onhangup( "wire" )
     } )
+  } )
+
+  /*
+  SIP-344. A REFER's credentials were checked, but not against the leg they
+  came on: any user's, in any realm, passed, and took the leg over - its
+  entity, state.authed, and call.auth.start and call.authed for the REFER's
+  user. A leg that belongs to a user now takes REFERs signed by that user
+  alone, and a REFER never changes a leg's entity. A leg that belongs to
+  nobody still takes on the user who signs its REFER, as before.
+  */
+  describe( "a REFER is signed by its leg's own user", function() {
+
+    /* the second leg is bob's, as a leg dialled to a user's phones is */
+    const bobs = () => ( { "entity": { "uri": "bob@dummy.com", "display": "Bob" } } )
+
+    /**
+     * REFER #1 with no credentials, for its challenge, then REFER #2 signed
+     * by user@realm. Resolves to REFER #2's responses.
+     * @param { object } child
+     * @param { string } user
+     * @param { string } realm
+     */
+    async function challengedthensigned( child, user, realm ) {
+      const first = refer( "sip:alice@atlanta.example.com" )
+      const second = refer( "sip:alice@atlanta.example.com" )
+
+      await child._dialog.callbacks.refer( first.req, first.res )
+      expect( first.sent ).to.deep.equal( [ 407 ] )
+
+      signas( child._auth, second.req, user, realm )
+      await child._dialog.callbacks.refer( second.req, second.res )
+      return second.sent
+    }
+
+    const others = [
+      { "who": "another user in the leg's realm", "user": "alice", "realm": "dummy.com" },
+      { "who": "the leg's username in another realm", "user": "bob", "realm": "elsewhere.com" }
+    ]
+
+    for( const { who, user, realm } of others ) {
+      it( `a REFER signed by ${who} is answered 403 without a lookup, and the leg keeps its entity`, async function() {
+        const { c, child, seen, counts } = await twolegscounted( bobs() )
+        const entity = child._entity
+
+        expect( await challengedthensigned( child, user, realm ) ).to.deep.equal( [ 403 ] )
+
+        expect( counts.lookups ).to.equal( 0 )
+        expect( seen.failed ).to.equal( 1 )
+        expect( seen.authstarts ).to.equal( 0 )
+        expect( seen.authed ).to.equal( 0 )
+        expect( child._entity ).to.equal( entity )
+        expect( child._entity.uri ).to.equal( "bob@dummy.com" )
+        stillup( c, child, seen )
+
+        await c.hangup()
+      } )
+    }
+
+    it( "a REFER signed by the leg's own user transfers, and the leg keeps its entity as it was", async function() {
+      const { c, child, seen, counts } = await twolegscounted( bobs() )
+      const entity = child._entity
+
+      expect( await challengedthensigned( child, "bob", "dummy.com" ) ).to.deep.equal( [ 202 ] )
+
+      expect( counts.lookups ).to.equal( 1 )
+      expect( seen.authed ).to.equal( 1 )
+      expect( seen.referred ).to.equal( 1 )
+      expect( child._entity ).to.equal( entity )
+      expect( child._entity.display ).to.equal( "Bob" )
+
+      await c.hangup()
+      child._onhangup( "wire" )
+    } )
+
+    /**
+     * The calls of an attended transfer, in call.js's terms: a_1 - b_1 and
+     * b_2 - c_1, b_1 and b_2 the phone's. b_2 belongs to nobody until its
+     * REFER is signed.
+     * @param { object } [ b_1entity ] - b_1's, if it has one
+     */
+    async function attended( b_1entity ) {
+      const srfscenario = new srf.srfscenario( options )
+
+      const b_1 = await new Promise( ( resolve ) => {
+        srfscenario.oncall( async ( call ) => { resolve( call ) } )
+        srfscenario.inbound()
+      } )
+      if( b_1entity ) b_1.entity = b_1entity
+
+      const a_1 = await b_1.newuac( { "contact": "1000@dummy" } )
+
+      const b_2 = await new Promise( ( resolve ) => {
+        srfscenario.oncall( async ( call ) => { resolve( call ) } )
+        srfscenario.inbound()
+      } )
+      await b_2.answer()
+      const c_1 = await b_2.newuac( { "contact": "1001@dummy" } )
+
+      const callid = b_1.sip.callid
+      const totag = b_1.sip.tags.local
+      const fromtag = b_1.sip.tags.remote
+      const referto = `sip:1000@dummy.com?Replaces=${callid}%3Bto-tag%3D${totag}%3Bfrom-tag%3D${fromtag}`
+
+      return { a_1, b_1, b_2, c_1, referto }
+    }
+
+    const notbobs = [
+      { "whose": "another user's", "entity": { "uri": "alice@dummy.com" } },
+      { "whose": "nobody's", "entity": undefined }
+    ]
+
+    for( const { whose, entity } of notbobs ) {
+      it( `an attended transfer whose Replaces names ${whose} call is answered 403, and nothing is transferred`, async function() {
+        const { a_1, b_1, b_2, c_1, referto } = await attended( entity )
+
+        const { second } = await challengedrefer( b_2, referto )
+
+        /* bob signed it, and b_2 is now bob's */
+        expect( b_2._entity.uri ).to.equal( "bob@dummy.com" )
+        expect( second.sent ).to.deep.equal( [ 403 ] )
+        expect( a_1.state.refered ).to.be.false
+        expect( b_1.destroyedcancelledorhungup ).to.not.be.ok
+        expect( b_2.destroyedcancelledorhungup ).to.not.be.ok
+
+        await b_1.hangup()
+        await b_2.hangup()
+        await a_1.hangup()
+        await c_1.hangup()
+      } )
+    }
   } )
 } )
