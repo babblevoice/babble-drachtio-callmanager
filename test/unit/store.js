@@ -161,4 +161,82 @@ describe( "callmanager - store", function() {
       "storebyrealm": 0
     } )
   } )
+
+  /*
+  SIP-344. set() adds a call under its entity and realm as they are, and
+  delete() removed it only from the ones it has then. A call whose entity or
+  realm changed between them stayed under the old ones for good: an outbound
+  leg stored under its contact's host, then authed by a REFER, say.
+  */
+  describe( "a call whose entity or realm changes", function() {
+
+    const empty = { "storebycallid": 0, "storebyuuid": 0, "storebyentity": 0, "storebyrealm": 0 }
+
+    it( "a call stored under its destination's host, then given an entity, is under the entity's realm alone, and delete leaves nothing", async function() {
+      const c = { "uuid": "1", "sip": { "callid": "cid1", "tags": { "local": "", "remote": "" } }, "destination": { "host": "203.0.113.5" } }
+      await callstore.set( c )
+      expect( ( await callstore.getbyrealm( "203.0.113.5" ) ).size ).to.equal( 1 )
+
+      c._entity = { "username": "bob", "realm": "biloxi.com", "uri": "bob@biloxi.com" }
+      await callstore.set( c )
+
+      expect( await callstore.getbyrealm( "203.0.113.5" ) ).to.be.false
+      expect( ( await callstore.getbyrealm( "biloxi.com" ) ).size ).to.equal( 1 )
+      expect( ( await callstore.getbyentity( "bob@biloxi.com" ) ).size ).to.equal( 1 )
+
+      await callstore.delete( c )
+      expect( await callstore.stats() ).to.deep.include( empty )
+    } )
+
+    it( "a call whose entity changes is under the new entity and realm alone, and delete leaves nothing", async function() {
+      const c = { "uuid": "1", "sip": { "callid": "cid1", "tags": { "local": "", "remote": "" } }, "_entity": { "uri": "alice@atlanta.com" } }
+      await callstore.set( c )
+
+      c._entity = { "uri": "bob@biloxi.com" }
+      await callstore.set( c )
+
+      expect( await callstore.getbyentity( "alice@atlanta.com" ) ).to.be.false
+      expect( await callstore.getbyrealm( "atlanta.com" ) ).to.be.false
+      expect( ( await callstore.getbyentity( "bob@biloxi.com" ) ).size ).to.equal( 1 )
+      expect( ( await callstore.getbyrealm( "biloxi.com" ) ).size ).to.equal( 1 )
+
+      await callstore.delete( c )
+      expect( await callstore.stats() ).to.deep.include( empty )
+    } )
+
+    it( "a call whose entity changes after it was last stored is still deleted from the entity and realm it was stored under", async function() {
+      const c = { "uuid": "1", "sip": { "callid": "cid1", "tags": { "local": "", "remote": "" } }, "_entity": { "uri": "alice@atlanta.com" } }
+      await callstore.set( c )
+
+      c._entity = { "uri": "bob@biloxi.com" }
+      await callstore.delete( c )
+
+      expect( await callstore.stats() ).to.deep.include( empty )
+    } )
+
+    it( "a call stored under its destination's host alone is deleted from it", async function() {
+      const c = { "uuid": "1", "sip": { "callid": "cid1", "tags": { "local": "", "remote": "" } }, "destination": { "host": "203.0.113.5" } }
+      await callstore.set( c )
+      await callstore.delete( c )
+
+      expect( await callstore.stats() ).to.deep.include( empty )
+    } )
+
+    it( "calls that share an entity keep it when one of them changes", async function() {
+      const a = { "uuid": "1", "sip": { "callid": "cid1", "tags": { "local": "", "remote": "" } }, "_entity": { "uri": "alice@atlanta.com" } }
+      const b = { "uuid": "2", "sip": { "callid": "cid2", "tags": { "local": "", "remote": "" } }, "_entity": { "uri": "alice@atlanta.com" } }
+      await callstore.set( a )
+      await callstore.set( b )
+
+      b._entity = { "uri": "bob@atlanta.com" }
+      await callstore.set( b )
+
+      expect( [ ...( await callstore.getbyentity( "alice@atlanta.com" ) ).keys() ] ).to.deep.equal( [ "1" ] )
+      expect( ( await callstore.getbyrealm( "atlanta.com" ) ).size ).to.equal( 2 )
+
+      await callstore.delete( a )
+      await callstore.delete( b )
+      expect( await callstore.stats() ).to.deep.include( empty )
+    } )
+  } )
 } )
