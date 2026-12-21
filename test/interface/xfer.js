@@ -1318,4 +1318,25 @@ describe( "xfer - REFER challenged for auth", function() {
       } )
     }
   } )
+
+  /*
+  SIP-346. A userlookup that throws, as #authrefer waits on it, was caught
+  by the REFER handler and logged: the REFER got no final response, and
+  the phone retransmitted it until its transaction timed out.
+  */
+  it( "a REFER whose user lookup throws is answered 500, and the call stays up", async function() {
+    const { c, child, seen } = await twolegscounted( {}, async () => {
+      throw new Error( "user database unavailable" )
+    } )
+
+    const only = refer( "sip:alice@atlanta.example.com" )
+    addcredentials( child, only.req )
+    await child._dialog.callbacks.refer( only.req, only.res )
+
+    expect( only.sent ).to.deep.equal( [ 500 ] )
+    expect( seen.authed ).to.equal( 0 )
+    stillup( c, child, seen )
+
+    await c.hangup()
+  } )
 } )
