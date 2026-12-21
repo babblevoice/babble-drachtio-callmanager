@@ -737,7 +737,10 @@ describe( "xfer - REFER challenged for auth", function() {
       const { c, child, seen } = await twolegs()
 
       const only = refer( "sip:alice@atlanta.example.com" )
-      only.req.setparsedheader( "from", { "uri": "sip:1000@10.0.0.5", "params": { "tag": "767sf76wew" } } )
+      /* a host with no dot: auth 1.3.1 finds no realm in it and leaves the 403
+         to us, and auth since SIP-305 sends its own 403 "Unknown domain". Not
+         an IP address, which auth since SIP-305 takes as the realm (SIP-338). */
+      only.req.setparsedheader( "from", { "uri": "sip:1000@nodomain", "params": { "tag": "767sf76wew" } } )
 
       /* the race: before the fix, nothing answered this REFER until auth's timer fired */
       const handled = child._dialog.callbacks.refer( only.req, only.res )
