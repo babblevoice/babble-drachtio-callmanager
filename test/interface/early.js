@@ -1068,9 +1068,10 @@ describe( "late negotiation - a leg that ends before its ACK", function() {
    * and nothing to destroy.
    * @param { object } srfscenario
    * @param { string } offer
+   * @param { Promise } [ acked ] - each ack() gives us the dialog only once this resolves
    * @returns { { acks: Array< string >, ended: boolean } } - our ACKs' bodies, and whether we sent the BYE
    */
-  function answerslate( srfscenario, offer ) {
+  function answerslate( srfscenario, offer, acked = undefined ) {
     const far = { "acks": [], "ended": false }
     const dialog = new srf.dialog()
     const destroy = dialog.destroy.bind( dialog )
@@ -1084,6 +1085,7 @@ describe( "late negotiation - a leg that ends before its ACK", function() {
       "res": { "msg": { "body": offer }, "get": () => undefined, "getParsedHeader": () => undefined },
       "ack": async ( sdp ) => {
         far.acks.push( sdp )
+        if( acked ) await acked
         return dialog
       }
     } ) )
@@ -1167,6 +1169,129 @@ describe( "late negotiation - a leg that ends before its ACK", function() {
       expect( opened ).to.have.lengthOf( 1 )
       expect( opened.filter( ( c ) => !c.closed ) ).to.have.lengthOf( 0 )
       expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
+    } )
+  } )
+
+  it( "the caller cancels as the far end answers, and the leg's channel arrives before the leg's hangup is over: the 200 is ACKed declining the offer and the dialog ended, with no CANCEL", async function() {
+
+    /*
+    Phone                 BV                   Gateway
+    |---------INVITE------>|                      |
+    |                      |---------INVITE------>| (no SDP)
+    |                      |<--------200 (offer)--|
+    |                      |  (channel opening)   |
+    |---------CANCEL------>|                      |
+    |<--------487----------|                      |
+    |                      |-----ACK (port 0)---->|
+    |                      |---------BYE--------->|
+
+    The leg's hangup was a CANCEL, and the channel could arrive while it was
+    still going (here the CANCEL is slow to go): the leg was not yet
+    destroyed, so the 200 was ACKed with our answer and the leg answered,
+    and nothing then sent the BYE - the far end was left answered with
+    nobody there.
+    */
+
+    await watched( async ( { opened, unhandled } ) => {
+      let cancels = 0
+      let cancelgo
+      const cancelgate = new Promise( ( resolve ) => cancelgo = resolve )
+      const cancel = srf.req.prototype.cancel
+      srf.req.prototype.cancel = async function( ...a ) {
+        cancels++
+        await cancelgate
+        return cancel.apply( this, a )
+      }
+
+      try {
+        const srfscenario = new srf.srfscenario()
+        const { caller, sent } = await inbound( srfscenario )
+        const far = answerslate( srfscenario, progress().msg.body )
+
+        const { opening, release } = holdopen( projectrtp, "openchannel" )
+
+        let confirmed = false
+        const newuacdone = caller.newuac( { "contact": "callto", "late": true }, {
+          "confirm": () => confirmed = true
+        } )
+
+        await opening
+        caller._oncanceled()
+        await sleep( 10 )
+        release()
+
+        const leg = await newuacdone
+        cancelgo()
+        await caller.waitforhangup()
+        await sleep( 50 )
+
+        expect( unhandled ).to.have.lengthOf( 0 )
+        expect( sent ).to.not.include( 200 )
+
+        /* one ACK, declining the offer, then a BYE - and no CANCEL for an
+           INVITE that has been answered */
+        expect( far.acks ).to.have.lengthOf( 1 )
+        expect( declinesall( far.acks[ 0 ] ) ).to.be.true
+        expect( far.ended ).to.be.true
+        expect( cancels ).to.equal( 0 )
+
+        expect( confirmed ).to.be.false
+        expect( leg.established ).to.be.false
+        expect( leg.state.cleaned ).to.be.true
+        expect( leg.channels.audio ).to.be.undefined
+        expect( opened.filter( ( c ) => !c.closed ) ).to.have.lengthOf( 0 )
+        expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
+      } finally {
+        cancelgo()
+        // eslint-disable-next-line require-atomic-updates
+        srf.req.prototype.cancel = cancel
+      }
+    } )
+  } )
+
+  it( "the caller cancels as the far end answers, and the leg's channel arrives while the ACK declining the offer goes: that is the 200's only ACK", async function() {
+
+    /* the leg's hangup has sent the ACK declining the offer, and is not over
+       until it returns: the leg went on to ACK with its answer as well */
+
+    await watched( async ( { opened, unhandled } ) => {
+      let ackgo
+      const acked = new Promise( ( resolve ) => ackgo = resolve )
+
+      try {
+        const srfscenario = new srf.srfscenario()
+        const { caller, sent } = await inbound( srfscenario )
+        const far = answerslate( srfscenario, progress().msg.body, acked )
+
+        const { opening, release } = holdopen( projectrtp, "openchannel" )
+
+        const newuacdone = caller.newuac( { "contact": "callto", "late": true } )
+
+        await opening
+        caller._oncanceled()
+        await sleep( 10 )
+        release()
+        await sleep( 10 )
+        ackgo()
+
+        const leg = await newuacdone
+        await caller.waitforhangup()
+        await sleep( 50 )
+
+        expect( unhandled ).to.have.lengthOf( 0 )
+        expect( sent ).to.not.include( 200 )
+
+        expect( far.acks ).to.have.lengthOf( 1 )
+        expect( declinesall( far.acks[ 0 ] ) ).to.be.true
+        expect( far.ended ).to.be.true
+
+        expect( leg.established ).to.be.false
+        expect( leg.state.cleaned ).to.be.true
+        expect( opened.filter( ( c ) => !c.closed ) ).to.have.lengthOf( 0 )
+        expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
+      } finally {
+        ackgo()
+      }
     } )
   } )
 
