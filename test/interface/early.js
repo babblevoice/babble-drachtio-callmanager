@@ -1068,10 +1068,12 @@ describe( "late negotiation - a leg that ends before its ACK", function() {
    * and nothing to destroy.
    * @param { object } srfscenario
    * @param { string } offer
-   * @param { Promise } [ acked ] - each ack() gives us the dialog only once this resolves
+   * @param { object } [ hooks ]
+   * @param { function(): Promise } [ hooks.before ] - run as our INVITE goes, before the far end answers
+   * @param { Promise } [ hooks.acked ] - each ack() gives us the dialog only once this resolves
    * @returns { { acks: Array< string >, ended: boolean } } - our ACKs' bodies, and whether we sent the BYE
    */
-  function answerslate( srfscenario, offer, acked = undefined ) {
+  function answerslate( srfscenario, offer, { before, acked } = {} ) {
     const far = { "acks": [], "ended": false }
     const dialog = new srf.dialog()
     const destroy = dialog.destroy.bind( dialog )
@@ -1080,15 +1082,18 @@ describe( "late negotiation - a leg that ends before its ACK", function() {
       return destroy( ...a )
     }
 
-    srfscenario.oncreateUAC( async () => ( {
-      "sdp": offer,
-      "res": { "msg": { "body": offer }, "get": () => undefined, "getParsedHeader": () => undefined },
-      "ack": async ( sdp ) => {
-        far.acks.push( sdp )
-        if( acked ) await acked
-        return dialog
+    srfscenario.oncreateUAC( async () => {
+      if( before ) await before()
+      return {
+        "sdp": offer,
+        "res": { "msg": { "body": offer }, "get": () => undefined, "getParsedHeader": () => undefined },
+        "ack": async ( sdp ) => {
+          far.acks.push( sdp )
+          if( acked ) await acked
+          return dialog
+        }
       }
-    } ) )
+    } )
     return far
   }
 
@@ -1261,7 +1266,7 @@ describe( "late negotiation - a leg that ends before its ACK", function() {
       try {
         const srfscenario = new srf.srfscenario()
         const { caller, sent } = await inbound( srfscenario )
-        const far = answerslate( srfscenario, progress().msg.body, acked )
+        const far = answerslate( srfscenario, progress().msg.body, { acked } )
 
         const { opening, release } = holdopen( projectrtp, "openchannel" )
 
@@ -1292,6 +1297,58 @@ describe( "late negotiation - a leg that ends before its ACK", function() {
       } finally {
         ackgo()
       }
+    } )
+  } )
+
+  it( "the caller cancels before the far end answers, and its 200 comes all the same: it is ACKed declining the offer and the dialog ended", async function() {
+
+    /*
+    Phone                 BV                   Gateway
+    |---------INVITE------>|                      |
+    |                      |---------INVITE------>| (no SDP)
+    |---------CANCEL------>|                      |
+    |<--------487----------|                      |
+    |                      |---------CANCEL------>|
+    |                      |<--------200 (offer)--| (sent before our CANCEL arrived)
+    |                      |-----ACK (port 0)---->|
+    |                      |---------BYE--------->|
+
+    A late leg's 200 is no dialog until we ACK it (noAck): there was nothing
+    to destroy, so it was neither ACKed nor BYEd, and the far end resent it
+    until it gave up.
+    */
+
+    await watched( async ( { opened, unhandled } ) => {
+      const srfscenario = new srf.srfscenario()
+      const { caller, sent } = await inbound( srfscenario )
+      const far = answerslate( srfscenario, progress().msg.body, {
+        "before": async () => {
+          caller._oncanceled()
+          await caller.waitforhangup()
+        }
+      } )
+
+      let confirmed = false
+      let failed = false
+      const leg = await caller.newuac( { "contact": "callto", "late": true }, {
+        "confirm": () => confirmed = true,
+        "fail": () => failed = true
+      } )
+      await sleep( 20 )
+
+      expect( unhandled ).to.have.lengthOf( 0 )
+      expect( sent ).to.not.include( 200 )
+
+      expect( far.acks ).to.have.lengthOf( 1 )
+      expect( declinesall( far.acks[ 0 ] ) ).to.be.true
+      expect( far.ended ).to.be.true
+
+      expect( confirmed ).to.be.false
+      expect( failed ).to.be.true
+      expect( leg.established ).to.be.false
+      expect( leg.state.cleaned ).to.be.true
+      expect( opened ).to.have.lengthOf( 0 )
+      expect( await callstore.stats() ).to.deep.include( { "storebycallid": 0, "storebyuuid": 0 } )
     } )
   } )
 
