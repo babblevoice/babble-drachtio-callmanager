@@ -1645,4 +1645,68 @@ describe( "call object", function() {
     expect( leg.destroyed ).to.be.true
     expect( c.destroyed ).to.be.true
   } )
+
+  /*
+  SIP-335 again, but the leg has answered its parent (#answerparent) before
+  its far end hangs up: the caller has had our 200, so the call was answered,
+  and is confirmed as it always was.
+  */
+  it( "a leg whose far end hangs up after the leg has answered its parent is confirmed and reported answered, while its hangup waits on its parent's", async function() {
+
+    const srfscenario = new srf.srfscenario()
+
+    const c = await new Promise( ( resolve ) => {
+      srfscenario.oncall( async ( call ) => { resolve( call ) } )
+      srfscenario.inbound()
+    } )
+
+    /* the parent is answered by the leg (#answerparent); hold its BYE:
+       destroy() resolves once it is answered, as srf's does */
+    let answerbye
+    const byeanswered = new Promise( ( resolve ) => { answerbye = resolve } )
+    srfscenario.oncreateUAS( async () => {
+      const dialog = new srf.dialog()
+      const destroy = dialog.destroy.bind( dialog )
+      dialog.destroy = async ( ...args ) => {
+        await byeanswered
+        return destroy( ...args )
+      }
+      return dialog
+    } )
+
+    /* the far end's BYE, once the leg has answered its parent: preconnect
+       runs in #answerparent after the parent's answer */
+    let leg
+    let parentanswered = false
+    c.preconnect( ( l ) => {
+      leg = l
+      parentanswered = c.established
+      leg._dialog.callbacks.destroy()
+    } )
+
+    const seen = { "confirm": 0, "fail": 0, "answered": 0 }
+    srfscenario.options.em.on( "call.answered", ( a ) => { if( a === leg ) seen.answered++ } )
+
+    try {
+      const newcall = await c.newuac( { "contact": "1000@dummy", "hangupparentonhangup": true }, {
+        "confirm": () => { seen.confirm++ },
+        "fail": () => { seen.fail++ }
+      } )
+
+      expect( newcall ).to.equal( leg )
+      expect( parentanswered ).to.be.true
+      expect( seen.confirm ).to.equal( 1 )
+      expect( seen.answered ).to.equal( 1 )
+
+      /* its hangup from the wire waits on its parent's BYE */
+      expect( leg._state._onhangup ).to.be.true
+      expect( leg.destroyed ).to.be.false
+    } finally {
+      answerbye()
+    }
+
+    await leg.waitforhangup()
+    expect( leg.destroyed ).to.be.true
+    expect( c.destroyed ).to.be.true
+  } )
 } )
