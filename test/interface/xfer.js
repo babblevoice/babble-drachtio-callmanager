@@ -397,10 +397,10 @@ describe( "xfer - REFER challenged for auth", function() {
    * @param { string } [ password ] - the phone's, if not the right one
    * @param { object } [ a ] - the auth whose challenge the phone answers, if
    * not the call's own (a registration's, say)
+   * @param { string } [ nc ] - the phone's count of its uses of the nonce
    */
-  function addcredentials( c, req, password = secret, a = c._auth ) {
+  function addcredentials( c, req, password = secret, a = c._auth, nc = "00000001" ) {
     const uri = "sip:" + username + "@" + a._realm
-    const nc = "00000001"
     const cnonce = "0a4f113b"
     const response = a.calcauthhash( username, password, a._realm, uri, req.msg.method, cnonce, nc )
 
@@ -1251,6 +1251,30 @@ describe( "xfer - REFER challenged for auth", function() {
       stillup( c, child, seen )
 
       await c.hangup()
+    } )
+
+    it( "a REFER that passes starts the count again", async function() {
+      const { c, child, seen, counts } = await twolegscounted()
+      /* a Replaces that names no call: auth passes, then the transfer is refused */
+      const nomatch = ( req ) => {
+        req.setparsedheader( "refer-to", { "uri": "sip:1000@dummy.com?Replaces=nocall%3Bto-tag%3Dnone%3Bfrom-tag%3Dnone" } )
+        addcredentials( child, req )
+      }
+
+      expect( await sendrefer( child, ( req ) => addcredentials( child, req, wrong ) ) ).to.deep.equal( [ 403 ] )
+      expect( await sendrefer( child, ( req ) => addcredentials( child, req, wrong ) ) ).to.deep.equal( [ 403 ] )
+      expect( await sendrefer( child, nomatch ) ).to.deep.equal( [ 400 ] )
+
+      expect( await sendrefer( child, ( req ) => addcredentials( child, req, wrong ) ) ).to.deep.equal( [ 403 ] )
+      expect( await sendrefer( child, ( req ) => addcredentials( child, req, wrong ) ) ).to.deep.equal( [ 403 ] )
+      /* the phone's second use of the nonce, so its next nc */
+      expect( await sendrefer( child, ( req ) => addcredentials( child, req, secret, child._auth, "00000002" ) ) ).to.deep.equal( [ 202 ] )
+
+      expect( counts.lookups ).to.equal( 6 )
+      expect( seen.referred ).to.equal( 1 )
+
+      await c.hangup()
+      child._onhangup( "wire" )
     } )
 
     it( "a REFER that passes after fewer than 3 failures transfers", async function() {
