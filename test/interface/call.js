@@ -2004,6 +2004,33 @@ describe( "call object", function() {
 
       await calls[ 0 ].hangup()
     } )
+
+    /*
+      SIP-346. A userlookup that threw for a later INVITE rejected _onauth,
+      which callmanager's _oninvite returned to srf: the rejection went
+      unhandled, and the INVITE had no response until the auth timer.
+    */
+    it( "a later INVITE whose user lookup throws is answered 500, and nothing is left unhandled", async function() {
+      const unhandled = watchunhandled()
+
+      const { calls, results, invite, final, answering } = phone( {
+        "userlookup": async () => { throw new Error( "user database unavailable" ) }
+      } )
+
+      invite( 1 )
+      const first = await final( 1 )
+
+      const handled = invite( 2, answering( first ) )
+      expect( ( await final( 2 ) ).code ).to.equal( 500 )
+      await handled
+      await new Promise( ( resolve ) => setImmediate( resolve ) )
+      unwatchunhandled()
+
+      expect( unhandled ).to.deep.equal( [] )
+      expect( results ).to.deep.equal( [] )
+
+      await calls[ 0 ].hangup()
+    } )
   } )
 
   it( "uas.newuac - a From with no realm ends the call at once (SIP-305)", async function() {
