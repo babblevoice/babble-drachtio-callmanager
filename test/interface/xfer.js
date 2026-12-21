@@ -17,35 +17,6 @@ describe( "xfer", function() {
     clearcallmanager()
   } )
 
-  /* TODO - this needs fixing as it requires auth now 1 legged is expected to do something and checking a blind xfer happened */
-  xit( "call blind xfer single leg should fail on auth", async function() {
-
-    const srfscenario = new srf.srfscenario( {
-      userlookup: () => {}
-    } )
-
-    const call = await new Promise( ( resolve ) => {
-      srfscenario.oncall( async ( call ) => { resolve( call ) } )
-      srfscenario.inbound()
-    } )
-
-    const req = new srf.req( new srf.options() )
-    const res = new srf.res()
-
-    let sipcodesent
-    res.onsend( ( sipcode ) => {
-      sipcodesent = sipcode
-    } )
-
-    await call.answer()
-
-    call._dialog.callbacks.refer( req, res )
-
-    await call.hangup()
-
-    expect( sipcodesent ).to.equal( 400 )
-  } )
-
   it( "call blind xfer 2 leg no auth", async function() {
 
     /*
@@ -800,6 +771,75 @@ describe( "xfer - REFER challenged for auth", function() {
       await unanswered.c.hangup()
       await refused.c.hangup()
       await handled
+    } )
+  } )
+
+  /*
+  SIP-334. A REFER on a call with no other leg is authed as on any call, and
+  one that passes has no one to transfer. Either way the call stays up. These
+  replace an xit from 2024 that expected 400 for a REFER with no credentials,
+  which auth now challenges.
+  */
+  describe( "a REFER on a call with no other leg", function() {
+
+    /**
+     * An answered inbound call and nothing else, the phone on which sends the
+     * REFERs, and a record of its auth and transfer events.
+     * @param { function } userlookup
+     */
+    async function oneleg( userlookup ) {
+      const srfscenario = new srf.srfscenario( { userlookup } )
+
+      const c = await new Promise( ( resolve ) => {
+        srfscenario.oncall( async ( call ) => { resolve( call ) } )
+        srfscenario.inbound()
+      } )
+
+      await c.answer()
+
+      const seen = { "referred": 0, "authed": 0, "failed": 0 }
+      const em = srfscenario.options.em
+      em.on( "call.referred", () => seen.referred++ )
+      em.on( "call.authed", ( a ) => { if( a === c ) seen.authed++ } )
+      em.on( "call.authed.failed", ( a ) => { if( a === c ) seen.failed++ } )
+
+      return { c, seen }
+    }
+
+    it( "with credentials for a user nobody knows, it is answered 403, and the call stays up", async function() {
+      const { c, seen } = await oneleg( async () => undefined )
+
+      const only = refer( "sip:alice@atlanta.example.com" )
+      addcredentials( c, only.req )
+      await c._dialog.callbacks.refer( only.req, only.res )
+
+      expect( only.sent ).to.deep.equal( [ 403 ] )
+      expect( seen.failed ).to.equal( 1 )
+      expect( seen.authed ).to.equal( 0 )
+      expect( seen.referred ).to.equal( 0 )
+      expect( c.destroyedcancelledorhungup ).to.not.be.ok
+      expect( c.hangup_cause ).to.be.undefined
+
+      await c.hangup()
+    } )
+
+    it( "once it passes auth, it is answered 400, as there is no one to transfer, and the call stays up", async function() {
+      const { c, seen } = await oneleg( options.userlookup )
+
+      const only = refer( "sip:alice@atlanta.example.com" )
+      addcredentials( c, only.req )
+      await c._dialog.callbacks.refer( only.req, only.res )
+
+      expect( only.sent ).to.deep.equal( [ 400 ] )
+      expect( only.msgs[ 0 ] ).to.equal( "We have no-one to refer" )
+      expect( seen.authed ).to.equal( 1 )
+      expect( seen.failed ).to.equal( 0 )
+      expect( seen.referred ).to.equal( 0 )
+      expect( c.state.refered ).to.be.false
+      expect( c.destroyedcancelledorhungup ).to.not.be.ok
+      expect( c.hangup_cause ).to.be.undefined
+
+      await c.hangup()
     } )
   } )
 
