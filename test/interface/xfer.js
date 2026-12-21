@@ -1031,4 +1031,137 @@ describe( "xfer - REFER challenged for auth", function() {
       await child.hangup()
     } )
   } )
+
+  /**
+   * An answered inbound call with a second leg, the phone on which sends the
+   * REFERs, with a count of user lookups and a record of anything that ends,
+   * transfers or auths that leg.
+   * @param { object } [ legoptions ] - more newuac options for the second leg, e.g. its entity
+   * @param { function } [ lookup ] - userlookup, if not options'
+   */
+  async function twolegscounted( legoptions = {}, lookup = options.userlookup ) {
+    const counts = { "lookups": 0 }
+    const srfscenario = new srf.srfscenario( {
+      "userlookup": async ( u, realm ) => {
+        counts.lookups++
+        return lookup( u, realm )
+      }
+    } )
+
+    const c = await new Promise( ( resolve ) => {
+      srfscenario.oncall( async ( call ) => { resolve( call ) } )
+      srfscenario.inbound()
+    } )
+
+    await c.answer()
+    const child = await c.newuac( { "contact": "1000@dummy", ...legoptions } )
+
+    const seen = { "byes": 0, "referred": 0, "authstarts": 0, "authed": 0, "failed": 0 }
+    const destroy = child._dialog.destroy.bind( child._dialog )
+    child._dialog.destroy = ( ...args ) => {
+      seen.byes++
+      return destroy( ...args )
+    }
+
+    const em = srfscenario.options.em
+    em.on( "call.referred", () => seen.referred++ )
+    em.on( "call.auth.start", ( a ) => { if( a.call === child ) seen.authstarts++ } )
+    em.on( "call.authed", ( a ) => { if( a === child ) seen.authed++ } )
+    em.on( "call.authed.failed", ( a ) => { if( a === child ) seen.failed++ } )
+
+    return { c, child, seen, counts }
+  }
+
+  /**
+   * The REFERs' leg is up, and nothing has ended or transferred it.
+   * @param { object } c
+   * @param { object } child
+   * @param { object } seen
+   */
+  function stillup( c, child, seen ) {
+    expect( child.destroyedcancelledorhungup ).to.not.be.ok
+    expect( child.hangup_cause ).to.be.undefined
+    expect( seen.byes ).to.equal( 0 )
+    expect( seen.referred ).to.equal( 0 )
+    expect( c.destroyedcancelledorhungup ).to.not.be.ok
+  }
+
+  /*
+  SIP-320. A REFER that fails auth leaves its call up (SIP-326), so a phone
+  could go on guessing passwords on the call for as long as it lasted, each
+  guess a user lookup, with nothing to stop it: a nonce used too often goes
+  stale, and its challenge hands out a new one. Once REFERs on a call have
+  failed auth 3 times, every REFER on it is refused 403, and nothing more is
+  looked up.
+  */
+  describe( "a phone that keeps failing a REFER's auth", function() {
+
+    const wrong = "not" + secret
+
+    /**
+     * Send a REFER on child, signed by prepare, and resolve to its responses.
+     * @param { object } child
+     * @param { function( object ): void } [ prepare ] - signs the REFER, or leaves it unsigned
+     */
+    async function sendrefer( child, prepare = () => {} ) {
+      const r = refer( "sip:alice@atlanta.example.com" )
+      prepare( r.req )
+      await child._dialog.callbacks.refer( r.req, r.res )
+      return r.sent
+    }
+
+    it( "after 3 failures, a REFER is answered 403 without a lookup, whatever it carries", async function() {
+      const { c, child, seen, counts } = await twolegscounted()
+
+      for( let i = 0; 3 > i; i++ ) {
+        expect( await sendrefer( child, ( req ) => addcredentials( child, req, wrong ) ) ).to.deep.equal( [ 403 ] )
+      }
+      expect( counts.lookups ).to.equal( 3 )
+      expect( seen.failed ).to.equal( 3 )
+
+      /* the wrong password again, the right one, and none at all */
+      expect( await sendrefer( child, ( req ) => addcredentials( child, req, wrong ) ) ).to.deep.equal( [ 403 ] )
+      expect( await sendrefer( child, ( req ) => addcredentials( child, req ) ) ).to.deep.equal( [ 403 ] )
+      expect( await sendrefer( child ) ).to.deep.equal( [ 403 ] )
+
+      expect( counts.lookups ).to.equal( 3 )
+      expect( seen.authstarts ).to.equal( 0 )
+      expect( seen.authed ).to.equal( 0 )
+      stillup( c, child, seen )
+
+      await c.hangup()
+    } )
+
+    it( "a nonce gone stale, and challenged afresh, gives the phone no more tries", async function() {
+      const { c, child, seen, counts } = await twolegscounted()
+
+      expect( await sendrefer( child, ( req ) => addcredentials( child, req, wrong ) ) ).to.deep.equal( [ 403 ] )
+      expect( await sendrefer( child, ( req ) => addcredentials( child, req, wrong ) ) ).to.deep.equal( [ 403 ] )
+
+      /* the nonce has been used as often as auth allows: a new challenge */
+      child._auth._nonceuses = child._auth._maxcnonces + 1
+      expect( await sendrefer( child, ( req ) => addcredentials( child, req, wrong ) ) ).to.deep.equal( [ 407 ] )
+      expect( counts.lookups ).to.equal( 3 )
+
+      expect( await sendrefer( child, ( req ) => addcredentials( child, req ) ) ).to.deep.equal( [ 403 ] )
+      expect( counts.lookups ).to.equal( 3 )
+      stillup( c, child, seen )
+
+      await c.hangup()
+    } )
+
+    it( "a REFER that passes after fewer than 3 failures transfers", async function() {
+      const { c, child, seen, counts } = await twolegscounted()
+
+      expect( await sendrefer( child, ( req ) => addcredentials( child, req, wrong ) ) ).to.deep.equal( [ 403 ] )
+      expect( await sendrefer( child, ( req ) => addcredentials( child, req, wrong ) ) ).to.deep.equal( [ 403 ] )
+      expect( await sendrefer( child, ( req ) => addcredentials( child, req ) ) ).to.deep.equal( [ 202 ] )
+
+      expect( counts.lookups ).to.equal( 3 )
+      expect( seen.referred ).to.equal( 1 )
+
+      await c.hangup()
+      child._onhangup( "wire" )
+    } )
+  } )
 } )
