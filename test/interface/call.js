@@ -741,6 +741,184 @@ describe( "call object", function() {
 
   } )
 
+  /* srf resolves dialog.destroy() only once our BYE is answered. A far end
+     that has gone never answers it, and srf gives up at Timer F, 32 s on. */
+  function byeneveranswered( d ) {
+    const bye = { "sent": 0 }
+    d.destroy = () => {
+      bye.sent++
+      return new Promise( () => {} )
+    }
+    return bye
+  }
+
+  function audioclosed( c ) {
+    return new Promise( ( resolve ) => c.on( "channel", ( ev ) => {
+      if( "close" === ev.event.action ) resolve( ev.event )
+    } ) )
+  }
+
+  /* "done" if p settles within ms, else "still waiting" */
+  function within( p, ms = 500 ) {
+    let timer
+    return Promise.race( [
+      p.then( () => "done" ),
+      new Promise( ( resolve ) => { timer = setTimeout( () => resolve( "still waiting" ), ms ) } )
+    ] ).finally( () => clearTimeout( timer ) )
+  }
+
+  it( "uas.newuac - when the caller hangs up, both channels close without waiting for the callee to answer our BYE", async function() {
+
+    const srfscenario = new srf.srfscenario()
+
+    const calleedialog = new srf.dialog( new srf.req() )
+    const bye = byeneveranswered( calleedialog )
+    srfscenario.oncreateUAC( () => calleedialog )
+
+    const c = await new Promise( ( resolve ) => {
+      srfscenario.oncall( async ( call ) => { resolve( call ) } )
+      srfscenario.inbound()
+    } )
+
+    const child = await c.newuac( { "contact": "1000@dummy" } )
+    expect( c.established ).to.be.true
+    expect( child.established ).to.be.true
+
+    const closed = Promise.all( [ audioclosed( c ), audioclosed( child ) ] )
+
+    /* mock the caller's BYE from the network */
+    c._dialog.destroy()
+
+    expect( await within( closed ) ).to.equal( "done" )
+    expect( bye.sent ).to.equal( 1 )
+    expect( await within( Promise.all( [ c.waitforhangup(), child.waitforhangup() ] ) ) ).to.equal( "done" )
+
+    expect( c.hangup_cause.src ).to.equal( "wire" )
+    expect( c.destroyed ).to.be.true
+    expect( child.destroyed ).to.be.true
+    expect( c.epochs.endat ).to.be.above( 0 )
+    expect( child.epochs.endat ).to.be.above( 0 )
+    expect( c.channels.closed.audio ).to.have.lengthOf( 1 )
+    expect( child.channels.closed.audio ).to.have.lengthOf( 1 )
+    expect( await callstore.stats() ).to.deep.include( {
+      "storebycallid": 0,
+      "storebyuuid": 0,
+      "storebyentity": 0
+    } )
+  } )
+
+  it( "uas.newuac - when the callee hangs up, both channels close without waiting for the caller to answer our BYE", async function() {
+
+    const srfscenario = new srf.srfscenario()
+
+    const callerdialog = new srf.dialog()
+    const bye = byeneveranswered( callerdialog )
+    srfscenario.oncreateUAS( () => callerdialog )
+
+    const c = await new Promise( ( resolve ) => {
+      srfscenario.oncall( async ( call ) => { resolve( call ) } )
+      srfscenario.inbound()
+    } )
+
+    /* hangupparentonhangup as babble-sip configures the callmanager */
+    const child = await c.newuac( { "contact": "1000@dummy", "hangupparentonhangup": true } )
+    expect( c.established ).to.be.true
+    expect( child.established ).to.be.true
+
+    const closed = Promise.all( [ audioclosed( c ), audioclosed( child ) ] )
+
+    /* mock the callee's BYE from the network */
+    child._dialog.destroy()
+
+    expect( await within( closed ) ).to.equal( "done" )
+    expect( bye.sent ).to.equal( 1 )
+    expect( await within( Promise.all( [ c.waitforhangup(), child.waitforhangup() ] ) ) ).to.equal( "done" )
+
+    expect( child.hangup_cause.src ).to.equal( "wire" )
+    expect( c.destroyed ).to.be.true
+    expect( child.destroyed ).to.be.true
+    expect( c.epochs.endat ).to.be.above( 0 )
+    expect( child.epochs.endat ).to.be.above( 0 )
+    expect( c.channels.closed.audio ).to.have.lengthOf( 1 )
+    expect( child.channels.closed.audio ).to.have.lengthOf( 1 )
+    expect( await callstore.stats() ).to.deep.include( {
+      "storebycallid": 0,
+      "storebyuuid": 0,
+      "storebyentity": 0
+    } )
+  } )
+
+  it( "uas.hangup - an answered call we hang up closes its channel without waiting for our BYE to be answered", async function() {
+
+    const srfscenario = new srf.srfscenario()
+
+    const d = new srf.dialog()
+    const bye = byeneveranswered( d )
+    srfscenario.oncreateUAS( () => d )
+
+    const c = await new Promise( ( resolve ) => {
+      srfscenario.oncall( async ( call ) => { resolve( call ) } )
+      srfscenario.inbound()
+    } )
+
+    await c.answer()
+    expect( c.established ).to.be.true
+
+    const closed = audioclosed( c )
+
+    expect( await within( c.hangup() ) ).to.equal( "done" )
+    expect( bye.sent ).to.equal( 1 )
+    expect( await within( closed ) ).to.equal( "done" )
+
+    expect( c.hangup_cause.src ).to.equal( "us" )
+    expect( c.destroyed ).to.be.true
+    expect( c.epochs.endat ).to.be.above( 0 )
+    expect( c.channels.closed.audio ).to.have.lengthOf( 1 )
+    expect( await callstore.stats() ).to.deep.include( {
+      "storebycallid": 0,
+      "storebyuuid": 0,
+      "storebyentity": 0
+    } )
+  } )
+
+  it( "uas.hangup - with a tone, the channel closes once it has played without waiting for our BYE to be answered", async function() {
+
+    /* the tone plays for 5 s before the BYE */
+    this.timeout( 8000 )
+
+    const srfscenario = new srf.srfscenario()
+
+    const d = new srf.dialog()
+    const bye = byeneveranswered( d )
+    srfscenario.oncreateUAS( () => d )
+
+    const c = await new Promise( ( resolve ) => {
+      srfscenario.oncall( async ( call ) => { resolve( call ) } )
+      srfscenario.inbound()
+    } )
+
+    await c.answer()
+    expect( c.established ).to.be.true
+
+    const closed = audioclosed( c )
+
+    await c.hangup( c.hangupcodes.TEMPORARILY_UNAVAILABLE, true )
+    expect( bye.sent ).to.equal( 0 )
+
+    expect( await within( closed, 6000 ) ).to.equal( "done" )
+    expect( bye.sent ).to.equal( 1 )
+    expect( await within( c.waitforhangup() ) ).to.equal( "done" )
+
+    expect( c.hangup_cause.reason ).to.equal( "TEMPORARILY_UNAVAILABLE" )
+    expect( c.destroyed ).to.be.true
+    expect( c.channels.closed.audio ).to.have.lengthOf( 1 )
+    expect( await callstore.stats() ).to.deep.include( {
+      "storebycallid": 0,
+      "storebyuuid": 0,
+      "storebyentity": 0
+    } )
+  } )
+
   it( "uas.newuac - new call event", async function() {
 
     const srfscenario = new srf.srfscenario()
