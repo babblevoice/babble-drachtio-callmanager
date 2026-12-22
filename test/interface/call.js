@@ -559,6 +559,53 @@ describe( "call object", function() {
     expect( child.state.cleaned ).to.be.true
   } )
 
+  it( "uas.newuac - a call keeps the uuid of the call that first adopted it", async function() {
+
+    const srfscenario = new srf.srfscenario()
+
+    const call = await new Promise( ( resolve ) => {
+      srfscenario.oncall( async ( call ) => { resolve( call ) } )
+      srfscenario.inbound()
+    } )
+
+    expect( call.firstparentuuid, "a call nobody adopted" ).to.be.undefined
+
+    const transferor = await call.newuac( { "contact": "1000@dummy" } )
+    const other = await call.newuac( { "contact": "1001@dummy" } )
+    expect( transferor.firstparentuuid ).to.equal( call.uuid )
+
+    /* adopted again by the same call, as a ring group does when a leg answers */
+    call.adopt( transferor )
+    expect( transferor.firstparentuuid ).to.equal( call.uuid )
+
+    /* taken away from its parent, as a transfer or a lost race does */
+    transferor.detach()
+    expect( transferor.parent ).to.be.undefined
+    expect( transferor.firstparentuuid ).to.equal( call.uuid )
+
+    /* the children of a call that is taken away keep it too */
+    call.detach()
+    expect( other.parent ).to.equal( false )
+    expect( other.firstparentuuid ).to.equal( call.uuid )
+
+    /* moved to another call, as an attended transfer does, it still names
+       the call it began in */
+    other.adopt( transferor )
+    expect( transferor.parent ).to.equal( other )
+    expect( transferor.firstparentuuid ).to.equal( call.uuid )
+
+    transferor.detach()
+    await transferor.hangup()
+    await other.hangup()
+    await call.hangup()
+
+    expect( await callstore.stats() ).to.deep.include( {
+      "storebycallid": 0,
+      "storebyuuid": 0,
+      "storebyentity": 0
+    } )
+  } )
+
   it( "uas.newuac - 486", async function() {
 
     const srfscenario = new srf.srfscenario()
