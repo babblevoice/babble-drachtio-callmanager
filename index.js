@@ -14,6 +14,7 @@ const default_options = {
   "registrar": false, /* our registrar object or falsey */
   "referauthrequired": true,
   "ignoreipv6candidates": true, /* ipv6 does not work in projectrtp */
+  "dnstimeout": 3000, /* mS a call waits for a hostname in the far end's SDP to resolve */
   "privacy": false,
   "hangupchildrenonhangup": true,
   "hangupparentonhangup": false,

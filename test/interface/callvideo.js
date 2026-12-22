@@ -1292,8 +1292,10 @@ describe( "call video codec convergence", function() {
       const originallookup = dns.lookup
       let lookingup, release
       const looking = new Promise( ( resolve ) => lookingup = resolve )
-      dns.lookup = function( host, cb ) {
+      dns.lookup = function( host, options, cb ) {
         if( "slow.example" !== host ) return originallookup.apply( this, arguments )
+        /* call.js asks for IPv4 (RTP-43): lookup( host, { family: 4 }, cb ) */
+        if( "function" === typeof options ) cb = options
         lookingup()
         release = () => cb( undefined, "127.0.0.9" )
       }
