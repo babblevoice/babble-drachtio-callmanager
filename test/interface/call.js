@@ -979,6 +979,9 @@ describe( "call object", function() {
 
     return {
       close,
+      /* the close projectrtp makes itself when its connection to the node
+         drops: no stats (RTP-36) */
+      "lost": ( chan ) => send( { "id": chan.id, "uuid": chan.uuid, "action": "close", "reason": "connection lost" } ),
       "destroy": async () => {
         connection.destroy()
         await rtpserver.destroy()
@@ -1112,6 +1115,40 @@ describe( "call object", function() {
       expect( await within( child.waitforhangup() ) ).to.equal( "done" )
       expect( c.hangup_cause ).to.include( { "reason": "NORMAL_CLEARING", "src": "us" } )
       expect( child.hangup_cause ).to.include( { "reason": "NORMAL_CLEARING" } )
+    } finally {
+      await teardown( node, [ legs.c, legs.child ] )
+    }
+  } )
+
+  it( "uas.newuac - when projectrtp loses its connection to the media server, both legs are hung up, with SERVER_ERROR", async function() {
+
+    const node = await fakemedianode()
+    const legs = {}
+    try {
+      Object.assign( legs, await bridgedonfakenode( new srf.srfscenario(), { "hangupparentonhangup": true } ) )
+      const { c, child, callerbye, calleebye } = legs
+
+      /* projectrtp makes this close itself, with no stats, for each channel
+         on a connection to a node that drops (RTP-36) */
+      node.lost( c.channels.audio )
+      node.lost( child.channels.audio )
+
+      expect( await within( c.waitforhangup() ) ).to.equal( "done" )
+      expect( await within( child.waitforhangup() ) ).to.equal( "done" )
+      expect( callerbye.sent ).to.equal( 1 )
+      expect( calleebye.sent ).to.equal( 1 )
+
+      expect( c.hangup_cause ).to.include( { "reason": "SERVER_ERROR", "sip": 500, "src": "us" } )
+      expect( child.hangup_cause ).to.include( { "reason": "SERVER_ERROR", "sip": 500 } )
+      expect( c.destroyed ).to.be.true
+      expect( child.destroyed ).to.be.true
+      expect( c.channels.closed.audio ).to.have.lengthOf( 1 )
+      expect( child.channels.closed.audio ).to.have.lengthOf( 1 )
+      expect( await callstore.stats() ).to.deep.include( {
+        "storebycallid": 0,
+        "storebyuuid": 0,
+        "storebyentity": 0
+      } )
     } finally {
       await teardown( node, [ legs.c, legs.child ] )
     }
