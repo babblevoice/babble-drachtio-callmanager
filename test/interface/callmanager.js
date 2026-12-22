@@ -95,6 +95,7 @@ describe( "callmanager", function() {
     expect( callmanager.hangupcodes ).to.have.property( "NOT_ALLOWED" ).that.is.a( "object" )
     expect( callmanager.hangupcodes ).to.have.property( "NOT_ACCEPTABLE" ).that.is.a( "object" )
     expect( callmanager.hangupcodes ).to.have.property( "PROXY_AUTHENTICATION" ).that.is.a( "object" )
+    expect( callmanager.hangupcodes ).to.have.property( "MEDIA_TIMEOUT" ).that.is.a( "object" )
     expect( callmanager.hangupcodes ).to.have.property( "REQUEST_TIMEOUT" ).that.is.a( "object" )
     expect( callmanager.hangupcodes ).to.have.property( "USER_GONE" ).that.is.a( "object" )
     expect( callmanager.hangupcodes ).to.have.property( "TEMPORARILY_UNAVAILABLE" ).that.is.a( "object" )
