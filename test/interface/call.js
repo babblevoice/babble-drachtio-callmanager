@@ -6,6 +6,7 @@ const srf = require( "../mock/srf.js" )
 const projectrtp = require( "@babblevoice/projectrtp" ).projectrtp
 const projectrtpmessage = require( "@babblevoice/projectrtp/lib/message.js" )
 const net = require( "net" )
+const { v4: uuidv4 } = require( "uuid" )
 
 /* These DO NOT form part of our interface */
 const clearcallmanager = require( "../../lib/callmanager.js" )._clear
@@ -599,6 +600,30 @@ describe( "call object", function() {
     expect( child.state.cleaned ).to.be.true
   } )
 
+  it( "uas.newuac - a 408 from the far end is REQUEST_TIMEOUT, not MEDIA_TIMEOUT, which shares its status", async function() {
+
+    const srfscenario = new srf.srfscenario()
+    srfscenario.oncreateUAC( () => {
+      throw { "status": 408 }
+    } )
+
+    const call = await new Promise( ( resolve ) => {
+      srfscenario.oncall( async ( call ) => { resolve( call ) } )
+      srfscenario.inbound()
+    } )
+
+    const children = []
+    await call.newuac( { "contact": "1000@dummy" }, { "early": ( c ) => {
+      children.push( c )
+    }
+    } )
+
+    expect( children.length ).to.equal( 1 )
+    expect( children[ 0 ].hangup_cause ).to.include( { "reason": "REQUEST_TIMEOUT", "sip": 408, "src": "wire" } )
+
+    await call.hangup()
+  } )
+
 
   it( "uas.newuac - timeout", async function() {
 
@@ -917,6 +942,203 @@ describe( "call object", function() {
       "storebyuuid": 0,
       "storebyentity": 0
     } )
+  } )
+
+  /* A media node of our own on the proxy, as a live RTP node is. It opens and
+     closes channels when asked, and lets a test close one itself, as
+     projectrtp does once no RTP has arrived for 20 s: "idle" for a channel in
+     a mix, "idle-timeout" for one on its own. The in-process engine can't
+     close a channel as idle any sooner than that. */
+  async function fakemedianode() {
+    const rtpserver = await callmanager.projectrtp.proxy.listen()
+    const status = { "channel": { "available": 5000, "current": 0 }, "workercount": 12, "instance": uuidv4() }
+
+    const connection = net.createConnection( 9002, "127.0.0.1" )
+    connection.on( "error", ( e ) => console.error( e ) )
+    await new Promise( ( resolve ) => connection.on( "connect", resolve ) )
+
+    const send = ( msg ) => connection.write( projectrtpmessage.createmessage( { ...msg, status } ) )
+    const stats = { "in": { "mos": 4.5, "count": 586, "dropped": 0, "skip": 0 }, "out": { "count": 303, "skip": 0 } }
+    const close = ( chan, reason ) => send( { "id": chan.id, "uuid": chan.uuid, "action": "close", reason, stats } )
+
+    let port = 10000
+    const messagestate = projectrtpmessage.newstate()
+    connection.on( "data", ( data ) => projectrtpmessage.parsemessage( messagestate, data, ( msg ) => {
+      if( "open" === msg.channel ) {
+        port += 2
+        send( { "id": msg.id, "uuid": uuidv4(), "action": "open",
+          "local": { port, "address": "192.168.0.141", "dtls": { "fingerprint": "Some fingerprint", "enabled": false } } } )
+      } else if( "close" === msg.channel ) {
+        close( msg, "requested" )
+      }
+    } ) )
+
+    /* announce the node, and give the proxy a moment to take it on */
+    send( {} )
+    await new Promise( ( resolve ) => setTimeout( resolve, 100 ) )
+
+    return {
+      close,
+      "destroy": async () => {
+        connection.destroy()
+        await rtpserver.destroy()
+      }
+    }
+  }
+
+  /* An inbound call bridged to a callee on the fake node. Neither phone answers
+     our BYE (#173), so nothing here waits on a BYE's response. */
+  async function bridgedonfakenode( srfscenario, childoptions = {} ) {
+    const callerdialog = new srf.dialog()
+    const callerbye = byeneveranswered( callerdialog )
+    srfscenario.oncreateUAS( () => callerdialog )
+
+    const calleedialog = new srf.dialog( new srf.req() )
+    const calleebye = byeneveranswered( calleedialog )
+    srfscenario.oncreateUAC( () => calleedialog )
+
+    const c = await new Promise( ( resolve ) => {
+      srfscenario.oncall( async ( call ) => { resolve( call ) } )
+      srfscenario.inbound()
+    } )
+
+    const child = await c.newuac( { "contact": "1000@dummy", ...childoptions } )
+    expect( c.established ).to.be.true
+    expect( child.established ).to.be.true
+    expect( c.channels.audio.uuid ).to.be.a( "string" )
+    expect( child.channels.audio.uuid ).to.be.a( "string" )
+
+    return { c, child, callerbye, calleebye }
+  }
+
+  /* hang up whatever a failed test left up while the node can still answer
+     the closes, then take the node away */
+  async function teardown( node, calls ) {
+    await Promise.all( calls.filter( ( x ) => x && !x.destroyed ).map( ( x ) => x.hangup() ) )
+    await node.destroy()
+  }
+
+  it( "uas.newuac - when the media server closes the caller's audio as idle, the callee is hung up at once, both with MEDIA_TIMEOUT", async function() {
+
+    const node = await fakemedianode()
+    const legs = {}
+    try {
+      Object.assign( legs, await bridgedonfakenode( new srf.srfscenario() ) )
+      const { c, child, callerbye, calleebye } = legs
+
+      node.close( c.channels.audio, "idle" )
+
+      expect( await within( c.waitforhangup() ) ).to.equal( "done" )
+      expect( await within( child.waitforhangup() ) ).to.equal( "done" )
+      expect( callerbye.sent ).to.equal( 1 )
+      expect( calleebye.sent ).to.equal( 1 )
+
+      expect( c.hangup_cause ).to.include( { "reason": "MEDIA_TIMEOUT", "sip": 408, "src": "us" } )
+      expect( child.hangup_cause ).to.include( { "reason": "MEDIA_TIMEOUT", "sip": 408 } )
+      expect( c.destroyed ).to.be.true
+      expect( child.destroyed ).to.be.true
+      expect( c.channels.closed.audio ).to.have.lengthOf( 1 )
+      expect( child.channels.closed.audio ).to.have.lengthOf( 1 )
+      expect( await callstore.stats() ).to.deep.include( {
+        "storebycallid": 0,
+        "storebyuuid": 0,
+        "storebyentity": 0
+      } )
+    } finally {
+      await teardown( node, [ legs.c, legs.child ] )
+    }
+  } )
+
+  it( "uas.newuac - when the media server closes the callee's audio as idle, the caller is hung up at once (hangupparentonhangup)", async function() {
+
+    const node = await fakemedianode()
+    const legs = {}
+    try {
+      /* hangupparentonhangup as babble-sip configures the callmanager */
+      Object.assign( legs, await bridgedonfakenode( new srf.srfscenario(), { "hangupparentonhangup": true } ) )
+      const { c, child, callerbye, calleebye } = legs
+
+      node.close( child.channels.audio, "idle-timeout" )
+
+      expect( await within( child.waitforhangup() ) ).to.equal( "done" )
+      expect( await within( c.waitforhangup() ) ).to.equal( "done" )
+      expect( calleebye.sent ).to.equal( 1 )
+      expect( callerbye.sent ).to.equal( 1 )
+
+      expect( child.hangup_cause ).to.include( { "reason": "MEDIA_TIMEOUT", "src": "us" } )
+      expect( c.hangup_cause ).to.include( { "reason": "MEDIA_TIMEOUT" } )
+      expect( c.destroyed ).to.be.true
+      expect( child.destroyed ).to.be.true
+    } finally {
+      await teardown( node, [ legs.c, legs.child ] )
+    }
+  } )
+
+  it( "uas.newuac - a callee set to continue on the other's hangup stays up when the caller's audio closes as idle", async function() {
+
+    const node = await fakemedianode()
+    const legs = {}
+    try {
+      Object.assign( legs, await bridgedonfakenode( new srf.srfscenario() ) )
+      const { c, child, calleebye } = legs
+      child.continueonotherhangup = true
+
+      node.close( c.channels.audio, "idle" )
+
+      expect( await within( c.waitforhangup() ) ).to.equal( "done" )
+      expect( c.hangup_cause ).to.include( { "reason": "MEDIA_TIMEOUT" } )
+
+      expect( await within( child.waitforhangup(), 200 ) ).to.equal( "still waiting" )
+      expect( child.destroyed ).to.be.false
+      expect( child.hangup_cause ).to.be.undefined
+      expect( calleebye.sent ).to.equal( 0 )
+    } finally {
+      await teardown( node, [ legs.c, legs.child ] )
+    }
+  } )
+
+  it( "uas.newuac - a close we didn't ask for, for another reason, still hangs up the callee, with NORMAL_CLEARING", async function() {
+
+    const node = await fakemedianode()
+    const legs = {}
+    try {
+      Object.assign( legs, await bridgedonfakenode( new srf.srfscenario() ) )
+      const { c, child } = legs
+
+      /* projectrtp's reason when the node shuts down with the channel open */
+      node.close( c.channels.audio, "shutdown" )
+
+      expect( await within( c.waitforhangup() ) ).to.equal( "done" )
+      expect( await within( child.waitforhangup() ) ).to.equal( "done" )
+      expect( c.hangup_cause ).to.include( { "reason": "NORMAL_CLEARING", "src": "us" } )
+      expect( child.hangup_cause ).to.include( { "reason": "NORMAL_CLEARING" } )
+    } finally {
+      await teardown( node, [ legs.c, legs.child ] )
+    }
+  } )
+
+  it( "uas.newuac - the caller's audio closing as idle during its hangup tone leaves the callee as that hangup would", async function() {
+
+    const node = await fakemedianode()
+    const legs = {}
+    try {
+      Object.assign( legs, await bridgedonfakenode( new srf.srfscenario() ) )
+      const { c, child, calleebye } = legs
+
+      /* a hangup of ours, with the unobtainable tone first, leaves relatives
+         alone; the audio closing during the tone ends it at once */
+      await c.hangup( c.hangupcodes.TEMPORARILY_UNAVAILABLE, true )
+      node.close( c.channels.audio, "idle" )
+
+      expect( await within( c.waitforhangup() ) ).to.equal( "done" )
+      expect( c.hangup_cause ).to.include( { "reason": "TEMPORARILY_UNAVAILABLE", "src": "us" } )
+
+      expect( await within( child.waitforhangup(), 200 ) ).to.equal( "still waiting" )
+      expect( child.destroyed ).to.be.false
+      expect( calleebye.sent ).to.equal( 0 )
+    } finally {
+      await teardown( node, [ legs.c, legs.child ] )
+    }
   } )
 
   it( "uas.newuac - new call event", async function() {
