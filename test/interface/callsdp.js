@@ -201,16 +201,22 @@ a=sendrecv`.replace( /(\r\n|\n|\r)/gm, "\r\n" )
 
   /**
    * Answers an inbound call with the offer given and returns the remote its
-   * channel was pointed at.
+   * channel was pointed at, the call's uuid and what it logged to stderr.
    * @param { string } offer
-   * @returns { Promise< object > } the remote given to the channel
+   * @returns { Promise< { remote: object, uuid: string, errors: Array< string > } > }
    */
   async function answerinto( offer ) {
     const originalopen = projectrtp.openchannel
+    const originalerror = console.error
     const opened = []
+    const errors = []
+    let uuid
     projectrtp.openchannel = async function( params, cb ) {
       opened.push( params )
       return originalopen.call( this, params, cb )
+    }
+    console.error = ( ...args ) => {
+      errors.push( args.map( String ).join( " " ) )
     }
 
     try {
@@ -223,6 +229,7 @@ a=sendrecv`.replace( /(\r\n|\n|\r)/gm, "\r\n" )
       await new Promise( ( resolve, reject ) => {
         srfscenario.oncall( async ( c ) => {
           try {
+            uuid = c.uuid
             await c.answer()
             await c.hangup()
             resolve()
@@ -236,13 +243,18 @@ a=sendrecv`.replace( /(\r\n|\n|\r)/gm, "\r\n" )
     } finally {
       // eslint-disable-next-line require-atomic-updates
       projectrtp.openchannel = originalopen
+      // eslint-disable-next-line require-atomic-updates
+      console.error = originalerror
     }
 
-    return opened.find( ( params ) => params && params.remote ).remote
+    return { remote: opened.find( ( params ) => params && params.remote ).remote, uuid, errors }
   }
 
+  /* the line #targetcandidate logs when it has no candidate left to use */
+  const allipv6line = ( errors ) => errors.filter( ( e ) => e.includes( "every ICE candidate" ) )
+
   it( "an offer whose candidates are all IPv6 is answered rather than throwing", async function() {
-    const remote = await answerinto( webrtcoffer(
+    const { remote, uuid, errors } = await answerinto( webrtcoffer(
       "a=candidate:1 1 udp 2122260223 2001:db8::1 40000 typ host\n" +
       "a=candidate:2 1 udp 2122260222 2001:db8::2 40002 typ srflx" ) )
 
@@ -251,15 +263,23 @@ a=sendrecv`.replace( /(\r\n|\n|\r)/gm, "\r\n" )
        last candidate that isn't a .local name, IPv6 or not, so that is it */
     expect( remote.address ).to.equal( "2001:db8::2" )
     expect( remote.port ).to.equal( 40002 )
+
+    /* and it is logged once, naming the call and the address used */
+    const logged = allipv6line( errors )
+    expect( logged ).to.have.lengthOf( 1 )
+    expect( logged[ 0 ] ).to.include( "call " + uuid + ":" )
+    expect( logged[ 0 ] ).to.include( "far end's audio SDP is IPv6" )
+    expect( logged[ 0 ] ).to.include( "\"2001:db8::2\"" )
   } )
 
   it( "an offer with a usable candidate beside an IPv6 one is targeted at the usable one", async function() {
-    const remote = await answerinto( webrtcoffer(
+    const { remote, errors } = await answerinto( webrtcoffer(
       "a=candidate:1 1 udp 2122260223 2001:db8::1 40000 typ host\n" +
       "a=candidate:2 1 udp 2122260222 127.0.0.2 40002 typ host" ) )
 
     expect( remote.address ).to.equal( "127.0.0.2" )
     expect( remote.port ).to.equal( 40002 )
+    expect( allipv6line( errors ) ).to.be.empty
   } )
 
 } )
