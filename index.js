@@ -13,7 +13,7 @@ const default_options = {
   "late": false,  /* Late negotiation */
   "registrar": false, /* our registrar object or falsey */
   "referauthrequired": true,
-  "ignoreipv6candidates": true, /* ipv6 does not work in projectrtp */
+  "ignoreipv6candidates": true, /* skip IPv6 ICE candidates until our SDP offers an IPv6 one and projectrtp's host can send over IPv6 */
   "dnstimeout": 3000, /* mS a call waits for a hostname in the far end's SDP to resolve */
   "privacy": false,
   "hangupchildrenonhangup": true,
