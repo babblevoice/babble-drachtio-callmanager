@@ -1,6 +1,7 @@
 
 const expect = require( "chai" ).expect
 const srf = require( "../mock/srf.js" )
+const projectrtp = require( "@babblevoice/projectrtp" ).projectrtp
 
 /* These DO NOT form part of our interface */
 const clearcallmanager = require( "../../lib/callmanager.js" )._clear
@@ -171,6 +172,114 @@ ${rtpmaps}a=sendrecv`.replace( /(\r\n|\n|\r)/gm, "\r\n" )
     expect( c.sdp.remote.selected.name ).to.equal( "pcma" )
 
     await c.hangup()
+  } )
+
+} )
+
+describe( "call remote target from ICE candidates", function() {
+
+  afterEach( function() {
+    clearcallmanager()
+  } )
+
+  /* a WebRTC offer whose m-line has only the candidates given */
+  const webrtcoffer = ( candidates ) => `v=0
+o=- 1608235282228 0 IN IP4 127.0.0.1
+s=
+c=IN IP4 192.168.0.141
+t=0 0
+m=audio 20000 UDP/TLS/RTP/SAVPF 8 101
+a=rtpmap:101 telephone-event/8000
+a=fmtp:101 0-16
+a=ice-ufrag:K8PO
+a=ice-pwd:3RU9dMh3eDbYsfJIyQ4ki5va
+a=fingerprint:sha-256 73:D5:EC:C0:BF:A7:CA:42:1B:DE:B6:EA:CE:B9:D0:32:38:65:50:4A:27:BF:58:9A:DF:24:B2:10:53:58:88:B9
+a=setup:actpass
+a=rtcp-mux
+${candidates}
+a=sendrecv`.replace( /(\r\n|\n|\r)/gm, "\r\n" )
+
+  /**
+   * Answers an inbound call with the offer given and returns the remote its
+   * channel was pointed at, the call's uuid and what it logged to stderr.
+   * @param { string } offer
+   * @returns { Promise< { remote: object, uuid: string, errors: Array< string > } > }
+   */
+  async function answerinto( offer ) {
+    const originalopen = projectrtp.openchannel
+    const originalerror = console.error
+    const opened = []
+    const errors = []
+    let uuid
+    projectrtp.openchannel = async function( params, cb ) {
+      opened.push( params )
+      return originalopen.call( this, params, cb )
+    }
+    console.error = ( ...args ) => {
+      errors.push( args.map( String ).join( " " ) )
+    }
+
+    try {
+      const srfscenario = new srf.srfscenario()
+      srfscenario.oncreateUAS( () => new srf.dialog() )
+
+      const inboundreq = new srf.req( new srf.options() )
+      inboundreq.msg.body = offer
+
+      await new Promise( ( resolve, reject ) => {
+        srfscenario.oncall( async ( c ) => {
+          try {
+            uuid = c.uuid
+            await c.answer()
+            await c.hangup()
+            resolve()
+          } catch( e ) {
+            reject( e )
+          }
+        } )
+
+        srfscenario.inbound( inboundreq )
+      } )
+    } finally {
+      // eslint-disable-next-line require-atomic-updates
+      projectrtp.openchannel = originalopen
+      // eslint-disable-next-line require-atomic-updates
+      console.error = originalerror
+    }
+
+    return { remote: opened.find( ( params ) => params && params.remote ).remote, uuid, errors }
+  }
+
+  /* the line #targetcandidate logs when it has no candidate left to use */
+  const allipv6line = ( errors ) => errors.filter( ( e ) => e.includes( "every ICE candidate" ) )
+
+  it( "an offer whose candidates are all IPv6 is answered rather than throwing", async function() {
+    const { remote, uuid, errors } = await answerinto( webrtcoffer(
+      "a=candidate:1 1 udp 2122260223 2001:db8::1 40000 typ host\n" +
+      "a=candidate:2 1 udp 2122260222 2001:db8::2 40002 typ srflx" ) )
+
+    /* no candidate we may use: the channel is opened on the target the sdp
+       gave and the call setup carries on. sdp's getaudio() takes the offer's
+       last candidate that isn't a .local name, IPv6 or not, so that is it */
+    expect( remote.address ).to.equal( "2001:db8::2" )
+    expect( remote.port ).to.equal( 40002 )
+
+    /* and it is logged once, naming the call and the address used */
+    const logged = allipv6line( errors )
+    expect( logged ).to.have.lengthOf( 1 )
+    expect( logged[ 0 ] ).to.include( "call " + uuid + ":" )
+    expect( logged[ 0 ] ).to.include( "far end's audio SDP is IPv6" )
+    expect( logged[ 0 ] ).to.include( "\"2001:db8::2\"" )
+  } )
+
+  it( "an offer with a usable candidate beside an IPv6 one is targeted at the usable one", async function() {
+    const { remote, errors } = await answerinto( webrtcoffer(
+      "a=candidate:1 1 udp 2122260223 2001:db8::1 40000 typ host\n" +
+      "a=candidate:2 1 udp 2122260222 127.0.0.2 40002 typ host" ) )
+
+    expect( remote.address ).to.equal( "127.0.0.2" )
+    expect( remote.port ).to.equal( 40002 )
+    expect( allipv6line( errors ) ).to.be.empty
   } )
 
 } )
