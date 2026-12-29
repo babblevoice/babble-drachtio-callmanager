@@ -83,6 +83,19 @@ Ends the call with busy.
 
 Answers the call (creates a dialog) and opens the required channel. Returns a promise.
 
+### The far end's media address
+
+A channel is pointed at the address the far end's SDP gives for that media:
+the m-line's own `c=` line, else the session's `c=`, else the `o=` line's
+address (RFC 4566 5.7), or for WebRTC its best ICE candidate. projectrtp takes
+an IP address only, so a hostname there is resolved first, to IPv4, waiting at
+most `dnstimeout` mS (default 3000). An IP address is never looked up.
+
+When the audio address does not resolve, or projectrtp refuses it, the call
+ends with `INCOMPATIBLE_DESTINATION` (488), as one with no usable audio m-line
+does. When the video address does, the call goes on audio-only, as if video
+had been declined.
+
 ## audio
 
 Returns the audio channel.
