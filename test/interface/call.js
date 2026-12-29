@@ -1709,4 +1709,60 @@ describe( "call object", function() {
     expect( leg.destroyed ).to.be.true
     expect( c.destroyed ).to.be.true
   } )
+
+  /*
+  SIP-359. The bridge can hang the leg up itself, and return rather than throw:
+  here the far end answers with no codec we take. The leg was never answered,
+  so it is not confirmed or reported answered, whichever bridge it was.
+  */
+  for( const late of [ false, true ] ) {
+    it( `a leg we hang up in the ${ late ? "late" : "early" } bridge, for want of a common codec, is reported failed, not answered`, async function() {
+
+      const srfscenario = new srf.srfscenario()
+
+      const c = await new Promise( ( resolve ) => {
+        srfscenario.oncall( async ( call ) => { resolve( call ) } )
+        srfscenario.inbound()
+      } )
+
+      /* the far end answers with G.723 only */
+      srfscenario.oncreateUAC( () => {
+        const sdp = [
+          "v=0",
+          "o=- 1608235282228 0 IN IP4 127.0.0.1",
+          "s=",
+          "c=IN IP4 192.168.0.141",
+          "t=0 0",
+          "m=audio 20000 RTP/AVP 4",
+          "a=sendrecv"
+        ].join( "\r\n" ) + "\r\n"
+
+        const dialog = new srf.dialog()
+        dialog.remote.sdp = sdp
+        /* a late leg reads the SDP from the 200 it has yet to ACK */
+        if( late ) {
+          dialog.res = new srf.req( new srf.options() )
+          dialog.res.msg.body = sdp
+        }
+        return dialog
+      } )
+
+      const seen = { "confirm": 0, "fail": 0, "answered": 0 }
+      srfscenario.options.em.on( "call.answered", () => { seen.answered++ } )
+
+      const leg = await c.newuac( { "contact": "1000@dummy", late }, {
+        "confirm": () => { seen.confirm++ },
+        "fail": () => { seen.fail++ }
+      } )
+
+      await leg.waitforhangup()
+      expect( leg.destroyed ).to.be.true
+      expect( leg.hangup_cause.reason ).to.equal( "INCOMPATIBLE_DESTINATION" )
+      expect( c.established ).to.be.false
+
+      await c.hangup()
+
+      expect( seen ).to.deep.equal( { "confirm": 0, "fail": 1, "answered": 0 } )
+    } )
+  }
 } )
