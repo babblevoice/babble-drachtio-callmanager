@@ -1002,8 +1002,8 @@ describe( "xfer - REFER challenged for auth", function() {
 
       const hangingup = c._onhangup( "wire" )
       expect( c._state._onhangup ).to.be.true
-      /* a hangup from the wire, which destroyedcancelledorhungup does not show */
-      expect( c.destroyedcancelledorhungup ).to.not.be.ok
+      /* a hangup from the wire counts as hanging up (SIP-335) */
+      expect( c.destroyedcancelledorhungup ).to.be.true
 
       release()
       await r.first
@@ -1032,6 +1032,85 @@ describe( "xfer - REFER challenged for auth", function() {
 
       expect( r.sent ).to.deep.equal( [ 487 ] )
       noauthnoxfer( c, child, seen )
+
+      await child.hangup()
+    } )
+  } )
+
+  /*
+  SIP-336. hangup( reason, true ) on an answered call with a 486 or a 480
+  plays the engaged or unobtainable tone, and hangs the call up 5 s later. The
+  call is ending all that time, so a REFER during the tone is answered 487 and
+  doesn't transfer. The phone's BYE, or a hangup(), during the tone still ends
+  the call at once.
+  */
+  describe( "a call playing its hangup tone", function() {
+
+    /**
+     * An answered inbound call with a second leg, playing the tone for reason.
+     * @param { object } reason - 486 or 480
+     */
+    async function twolegsplayingtone( reason ) {
+      const srfscenario = new srf.srfscenario( options )
+
+      const c = await new Promise( ( resolve ) => {
+        srfscenario.oncall( async ( call ) => { resolve( call ) } )
+        srfscenario.inbound()
+      } )
+
+      await c.answer()
+      const child = await c.newuac( { "contact": "1000@dummy" } )
+
+      const seen = { "referred": 0 }
+      srfscenario.options.em.on( "call.referred", () => seen.referred++ )
+
+      await c.hangup( reason, true )
+      expect( c.destroyed, "still up while the tone plays" ).to.be.false
+
+      return { c, child, seen }
+    }
+
+    for( const reason of [ call.hangupcodes.USER_BUSY, call.hangupcodes.TEMPORARILY_UNAVAILABLE ] ) {
+      it( `a REFER during the ${reason.sip} tone is answered 487, and doesn't transfer`, async function() {
+        const { c, child, seen } = await twolegsplayingtone( reason )
+        c.referauthrequired = false
+
+        const r = refer( "sip:alice@atlanta.example.com" )
+        await c._dialog.callbacks.refer( r.req, r.res )
+
+        expect( r.sent ).to.deep.equal( [ 487 ] )
+        expect( seen.referred ).to.equal( 0 )
+        expect( c.state.refered ).to.be.false
+        expect( child.state.refered ).to.be.false
+        expect( c.destroyedcancelledorhungup ).to.be.true
+
+        await c.hangup()
+        await child.hangup()
+      } )
+    }
+
+    it( "the phone's BYE during the tone ends the call at once", async function() {
+      const { c, child } = await twolegsplayingtone( call.hangupcodes.USER_BUSY )
+
+      const start = Date.now()
+      c._dialog.callbacks.destroy()
+      await c.waitforhangup()
+
+      expect( c.destroyed ).to.be.true
+      expect( Date.now() - start ).to.be.below( 1000 )
+      expect( c.hangup_cause.reason ).to.equal( "USER_BUSY" )
+
+      await child.hangup()
+    } )
+
+    it( "a hangup() during the tone ends the call at once", async function() {
+      const { c, child } = await twolegsplayingtone( call.hangupcodes.TEMPORARILY_UNAVAILABLE )
+
+      const start = Date.now()
+      await c.hangup()
+
+      expect( c.destroyed ).to.be.true
+      expect( Date.now() - start ).to.be.below( 1000 )
 
       await child.hangup()
     } )

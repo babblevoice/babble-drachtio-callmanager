@@ -1587,4 +1587,182 @@ describe( "call object", function() {
     c._onhangup( "wire" )
 
   } )
+
+  /*
+  SIP-335. A leg's far end can hang up while the leg is being bridged, once
+  the leg listens for its BYE. With hangupparentonhangup, as babble-sip sets
+  it, the leg's hangup from the wire waits on its parent's, and the leg is not
+  destroyed until that is done. It is going all the same, so newuac reports it
+  failed, not answered.
+  */
+  it( "a leg whose far end hangs up while it is bridged is reported failed, not answered, while its hangup waits on its parent's", async function() {
+
+    const srfscenario = new srf.srfscenario()
+
+    const c = await new Promise( ( resolve ) => {
+      srfscenario.oncall( async ( call ) => { resolve( call ) } )
+      srfscenario.inbound()
+    } )
+    await c.answer()
+
+    /* hold the parent's BYE: destroy() resolves once it is answered, as srf's does */
+    let answerbye
+    const byeanswered = new Promise( ( resolve ) => { answerbye = resolve } )
+    const destroy = c._dialog.destroy.bind( c._dialog )
+    c._dialog.destroy = async ( ...args ) => {
+      await byeanswered
+      return destroy( ...args )
+    }
+
+    /* the far end's BYE, once the leg listens for it: preconnect runs in
+       #answerparent, after _onearlybridge has added the leg's events */
+    let leg
+    c.preconnect( ( l ) => {
+      leg = l
+      leg._dialog.callbacks.destroy()
+    } )
+
+    const seen = { "confirm": 0, "fail": 0, "answered": 0 }
+    srfscenario.options.em.on( "call.answered", ( a ) => { if( a === leg ) seen.answered++ } )
+
+    const newcall = await c.newuac( { "contact": "1000@dummy", "hangupparentonhangup": true }, {
+      "confirm": () => { seen.confirm++ },
+      "fail": () => { seen.fail++ }
+    } )
+
+    expect( newcall ).to.equal( leg )
+    expect( seen.confirm ).to.equal( 0 )
+    expect( seen.answered ).to.equal( 0 )
+    expect( seen.fail ).to.equal( 1 )
+
+    /* its hangup from the wire waits on its parent's BYE */
+    expect( leg._state._onhangup ).to.be.true
+    expect( leg.destroyed ).to.be.false
+    expect( leg.destroyedcancelledorhungup ).to.be.true
+
+    answerbye()
+    await leg.waitforhangup()
+    expect( leg.destroyed ).to.be.true
+    expect( c.destroyed ).to.be.true
+  } )
+
+  /*
+  SIP-335 again, but the leg has answered its parent (#answerparent) before
+  its far end hangs up: the caller has had our 200, so the call was answered,
+  and is confirmed as it always was.
+  */
+  it( "a leg whose far end hangs up after the leg has answered its parent is confirmed and reported answered, while its hangup waits on its parent's", async function() {
+
+    const srfscenario = new srf.srfscenario()
+
+    const c = await new Promise( ( resolve ) => {
+      srfscenario.oncall( async ( call ) => { resolve( call ) } )
+      srfscenario.inbound()
+    } )
+
+    /* the parent is answered by the leg (#answerparent); hold its BYE:
+       destroy() resolves once it is answered, as srf's does */
+    let answerbye
+    const byeanswered = new Promise( ( resolve ) => { answerbye = resolve } )
+    srfscenario.oncreateUAS( async () => {
+      const dialog = new srf.dialog()
+      const destroy = dialog.destroy.bind( dialog )
+      dialog.destroy = async ( ...args ) => {
+        await byeanswered
+        return destroy( ...args )
+      }
+      return dialog
+    } )
+
+    /* the far end's BYE, once the leg has answered its parent: preconnect
+       runs in #answerparent after the parent's answer */
+    let leg
+    let parentanswered = false
+    c.preconnect( ( l ) => {
+      leg = l
+      parentanswered = c.established
+      leg._dialog.callbacks.destroy()
+    } )
+
+    const seen = { "confirm": 0, "fail": 0, "answered": 0 }
+    srfscenario.options.em.on( "call.answered", ( a ) => { if( a === leg ) seen.answered++ } )
+
+    try {
+      const newcall = await c.newuac( { "contact": "1000@dummy", "hangupparentonhangup": true }, {
+        "confirm": () => { seen.confirm++ },
+        "fail": () => { seen.fail++ }
+      } )
+
+      expect( newcall ).to.equal( leg )
+      expect( parentanswered ).to.be.true
+      expect( seen.confirm ).to.equal( 1 )
+      expect( seen.answered ).to.equal( 1 )
+
+      /* its hangup from the wire waits on its parent's BYE */
+      expect( leg._state._onhangup ).to.be.true
+      expect( leg.destroyed ).to.be.false
+    } finally {
+      answerbye()
+    }
+
+    await leg.waitforhangup()
+    expect( leg.destroyed ).to.be.true
+    expect( c.destroyed ).to.be.true
+  } )
+
+  /*
+  SIP-359. The bridge can hang the leg up itself, and return rather than throw:
+  here the far end answers with no codec we take. The leg was never answered,
+  so it is not confirmed or reported answered, whichever bridge it was.
+  */
+  for( const late of [ false, true ] ) {
+    it( `a leg we hang up in the ${ late ? "late" : "early" } bridge, for want of a common codec, is reported failed, not answered`, async function() {
+
+      const srfscenario = new srf.srfscenario()
+
+      const c = await new Promise( ( resolve ) => {
+        srfscenario.oncall( async ( call ) => { resolve( call ) } )
+        srfscenario.inbound()
+      } )
+
+      /* the far end answers with G.723 only */
+      srfscenario.oncreateUAC( () => {
+        const sdp = [
+          "v=0",
+          "o=- 1608235282228 0 IN IP4 127.0.0.1",
+          "s=",
+          "c=IN IP4 192.168.0.141",
+          "t=0 0",
+          "m=audio 20000 RTP/AVP 4",
+          "a=sendrecv"
+        ].join( "\r\n" ) + "\r\n"
+
+        const dialog = new srf.dialog()
+        dialog.remote.sdp = sdp
+        /* a late leg reads the SDP from the 200 it has yet to ACK */
+        if( late ) {
+          dialog.res = new srf.req( new srf.options() )
+          dialog.res.msg.body = sdp
+        }
+        return dialog
+      } )
+
+      const seen = { "confirm": 0, "fail": 0, "answered": 0 }
+      srfscenario.options.em.on( "call.answered", () => { seen.answered++ } )
+
+      const leg = await c.newuac( { "contact": "1000@dummy", late }, {
+        "confirm": () => { seen.confirm++ },
+        "fail": () => { seen.fail++ }
+      } )
+
+      await leg.waitforhangup()
+      expect( leg.destroyed ).to.be.true
+      expect( leg.hangup_cause.reason ).to.equal( "INCOMPATIBLE_DESTINATION" )
+      expect( c.established ).to.be.false
+
+      await c.hangup()
+
+      expect( seen ).to.deep.equal( { "confirm": 0, "fail": 1, "answered": 0 } )
+    } )
+  }
 } )
